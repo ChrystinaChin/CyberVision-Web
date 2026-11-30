@@ -2,19 +2,20 @@ import base64
 import functools
 import io
 import json
+import logging
 import os
 import queue
 import re
 import socket
 import sqlite3
-import tempfile
-import uuid
-import logging
 import threading
 import time
+import uuid
 import wave
+import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
@@ -24,97 +25,26 @@ import pandas as pd
 import psutil
 import streamlit as st
 
-# Prevent OpenCV helper operations from competing with the WebRTC encoder.
-try:
-    cv2.setNumThreads(1)
-except Exception:
-    pass
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 LOG = logging.getLogger("cybervision")
-CLOUD_STATUS_LOCK = threading.Lock()
-CLOUD_STATUS = {"last_success": "", "last_error": "", "last_attempt": "",
-                "storage_success": "", "storage_error": "",
-                "firestore_success": "", "firestore_error": ""}
-CLOUD_SYNC_LOCK = threading.Lock()
-YOLO_INFERENCE_LOCK = threading.Lock()
-RESOURCE_LOAD_LOCK = threading.Lock()
-RESOURCE_LOAD = {"level": 0, "cpu": 0.0, "ram": 0.0, "updated_at": 0.0,
-                 "cpu_host": 0.0, "cpu_process": 0.0, "downshift_since": 0.0}
-RESOURCE_DOWNSHIFT_HOLD_SEC = 10.0
-# Google Cloud clients are created only on the Streamlit script thread.
-# Background upload threads never call st.secrets / st.cache_resource.
-CLOUD_CLIENTS_LOCK = threading.Lock()
-CLOUD_CLIENTS = {"storage": None, "firestore": None}
 
-
-def _update_cloud_status(success: bool, detail: str = "", service: str = "") -> None:
-    # Workers must never access st.session_state or st.secrets.
-    with CLOUD_STATUS_LOCK:
-        key = "last_success" if success else "last_error"
-        CLOUD_STATUS[key] = datetime.now().strftime("%Y-%m-%d %H:%M:%S") + (f" — {detail}" if detail else "")
-        CLOUD_STATUS["last_attempt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if service in ("storage", "firestore"):
-            CLOUD_STATUS[service + ("_success" if success else "_error")] = CLOUD_STATUS[key]
-            if success:
-                CLOUD_STATUS[service + "_error"] = ""
-        # Do not erase an outstanding Firestore failure when Storage succeeds.
-        if success and not CLOUD_STATUS["storage_error"] and not CLOUD_STATUS["firestore_error"]:
-            CLOUD_STATUS["last_error"] = ""
-    if not success:
-        LOG.warning("Cloud sync: %s", detail)
-
-
-# Must be the absolute first Streamlit command executed
-st.set_page_config(
-    page_title="CyberVision",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-# A Streamlit rerun re-executes this module, replacing ordinary Python globals.
-# The background uploader survives reruns, so client references, locks and status
-# must survive too. Never call Streamlit APIs from the upload worker itself.
-@st.cache_resource(show_spinner=False)
-def _shared_cloud_runtime() -> dict:
-    return {
-        "status_lock": threading.RLock(),
-        "status": {"last_success": "", "last_error": "", "last_attempt": "",
-                   "storage_success": "", "storage_error": "",
-                   "firestore_success": "", "firestore_error": ""},
-        "sync_lock": threading.Lock(),
-        "clients_lock": threading.RLock(),
-        "clients": {"storage": None, "firestore": None, "worker": None},
-    }
-
-_CLOUD_RUNTIME = _shared_cloud_runtime()
-CLOUD_STATUS_LOCK = _CLOUD_RUNTIME["status_lock"]
-CLOUD_STATUS = _CLOUD_RUNTIME["status"]
-CLOUD_SYNC_LOCK = _CLOUD_RUNTIME["sync_lock"]
-CLOUD_CLIENTS_LOCK = _CLOUD_RUNTIME["clients_lock"]
-CLOUD_CLIENTS = _CLOUD_RUNTIME["clients"]
-
+# =============================================================================
+# OPTIONAL DEPENDENCIES
+# =============================================================================
 try:
-    from ultralytics import YOLO
-    YOLO_AVAILABLE = True
-    YOLO_IMPORT_ERROR = ""
-except Exception as _yolo_import_exc:
-    YOLO = None
-    YOLO_AVAILABLE = False
-    YOLO_IMPORT_ERROR = f"{type(_yolo_import_exc).__name__}: {_yolo_import_exc}"
+    import ollama
+    OLLAMA_AVAILABLE = True
+except Exception:
+    OLLAMA_AVAILABLE = False
 
 try:
     import yara
     YARA_AVAILABLE = True
 except Exception:
-    yara = None
     YARA_AVAILABLE = False
-
-try:
-    import ollama
-    OLLAMA_AVAILABLE = True
-except Exception:
-    ollama = None
-    OLLAMA_AVAILABLE = False
 
 try:
     from google.cloud import storage
@@ -124,30 +54,31 @@ except Exception:
     GCS_AVAILABLE = False
 
 try:
-    from google.cloud import firestore
-    FIRESTORE_AVAILABLE = True
-except Exception:
-    firestore = None
-    FIRESTORE_AVAILABLE = False
-
-try:
     from google.oauth2 import service_account as gcp_service_account
     GOOGLE_AUTH_AVAILABLE = True
 except Exception:
     gcp_service_account = None
     GOOGLE_AUTH_AVAILABLE = False
 
-GCP_AVAILABLE = bool(GCS_AVAILABLE)
+GCP_AVAILABLE = GCS_AVAILABLE
+
+try:
+    from ultralytics import YOLO
+    YOLO_AVAILABLE = True
+    YOLO_IMPORT_ERROR = ""
+except Exception as _yolo_import_exc:
+    YOLO_AVAILABLE = False
+    YOLO_IMPORT_ERROR = f"{type(_yolo_import_exc).__name__}: {_yolo_import_exc}"
 
 try:
     import av
-    from streamlit_webrtc import webrtc_streamer, WebRtcMode, VideoProcessorBase
+    from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
     WEBRTC_AVAILABLE = True
 except Exception:
     av = None
-    webrtc_streamer = None
-    WebRtcMode = None
     VideoProcessorBase = object
+    WebRtcMode = None
+    webrtc_streamer = None
     WEBRTC_AVAILABLE = False
 
 try:
@@ -158,390 +89,377 @@ except Exception:
     REQUESTS_AVAILABLE = False
 
 
-def is_cloud_environment() -> bool:
-    """Hosted server (no physical camera) -> use the visitor's browser camera."""
-    force_webrtc = os.environ.get("CYBERVISION_FORCE_WEBRTC", "").strip().lower()
-    if force_webrtc in ("1", "true", "yes"):
-        return True
-
-    force_local = os.environ.get("CYBERVISION_FORCE_LOCAL_CAMERA", "").strip().lower()
-    if force_local in ("1", "true", "yes"):
-        return False
-
-    if os.path.exists("/mount/src"):
-        return True
-
-    if os.environ.get("HOME") == "/home/appuser":
-        return True
-
-    for env_name in ("RENDER", "K_SERVICE", "DYNO", "RAILWAY_ENVIRONMENT", "SPACE_ID", "FLY_APP_NAME"):
-        if os.environ.get(env_name):
-            return True
-
-    return False
-
-
-def local_camera_available() -> bool:
-    """Best-effort probe for a real, locally-attached camera device."""
-    try:
-        probe = cv2.VideoCapture(CONFIG["CAMERA_SOURCES"][0])
-        opened = probe.isOpened()
-        probe.release()
-        return opened
-    except Exception:
-        return False
-
-
-def _writable_data_dir() -> str:
-    """Hosted file systems are often read-only; fall back to the OS temp dir."""
-    base = os.path.dirname(os.path.abspath(__file__))
-    try:
-        probe = os.path.join(base, ".cv_write_test")
-        with open(probe, "w") as f:
-            f.write("ok")
-        os.remove(probe)
-        return base
-    except Exception:
-        return tempfile.gettempdir()
-
-
-_DATA_DIR = _writable_data_dir()
-
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
 CONFIG: Dict[str, Any] = {
-    "APP_NAME": "CyberVision",
-    "APP_SUBTITLE": "Adaptive Context Optimization at the Edge",
+    "APP_TITLE": "CyberVision",
+    "APP_SUBTITLE": "Edge Fire & Smoke AI",
     "VLM_MODEL": "moondream",
-    "CAMERA_INDEX": 0,
-    "CAMERA_SOURCES": [0],  # Primary webcam only; probing 9 devices causes phantom feeds/hangs
-    "WEBRTC_ANALYSIS_WIDTH": 320,       # limit browser-side OpenCV analysis resolution
-    "WEBRTC_TICK_SEC": 1.0,             # analysis/status tick; browser video is independent
-    "WEBRTC_YOLO_MIN_INTERVAL_SEC": 1.75,  # L0 only; L1/L2 are dynamically slower
-    "WEBRTC_SAMPLE_INTERVAL_SEC": 0.4,   # analysis only; browser camera stays live during throttling
-    "WEBRTC_STALL_WARNING_SEC": 6.0,  # show a reconnect action once frames stop
-    "YOLO_CPU_THREADS": 1,  # preserve CPU capacity for WebRTC encoding and UI
-    "WEBRTC_YOLO_RESULT_TTL_SEC": 3.0,  # boxes older than this are dropped
-    "WEBRTC_FRAME_MAX_AGE_SEC": 8.0,    # leave headroom for the L2 sampling interval
-    "LOCAL_PIPELINE_INTERVAL_SEC": 0.65,  # keep local camera redraws independent of AI inference
+    "YOLO_MODEL_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "best.pt"),
+    "YOLO_CONFIDENCE": 0.25,
+    "YOLO_FIRE_CONFIDENCE": 0.45,
+    "YOLO_SMOKE_CONFIDENCE": 0.45,
+    "VISUAL_SMOKE_MIN_RATIO": 0.08,
+    "VISUAL_SMOKE_MOTION_MIN_RATIO": 0.008,
+    "YOLO_IMAGE_SIZE": 384,
+    "YOLO_CPU_THREADS": 1,
+    "YOLO_EVERY_N_FRAMES": 2,
+    "WEBRTC_YOLO_MIN_INTERVAL_SEC": 3.0,
+    "WEBRTC_YOLO_RESULT_TTL_SEC": 4.0,
+    "WEBRTC_TICK_SEC": 1.0,
+    "WEBRTC_SAMPLE_INTERVAL_SEC": 0.75,
+    "WEBRTC_ANALYSIS_WIDTH": 320,
     "SNAPSHOT_ANALYSIS_WIDTH": 640,
-    "CAMERA_CONNECT_HINT_SEC": 15,
-    "BUSY_FLAG_TIMEOUT_SEC": 8.0,
+    "WEBRTC_FRAME_MAX_AGE_SEC": 5.0,
+    "CAMERA_CONNECT_HINT_SEC": 8.0,
+    "WEBRTC_STALL_WARNING_SEC": 8.0,
+    "WEBRTC_AUTO_RECONNECT_AFTER_SEC": 20.0,
+    "LOCAL_PIPELINE_INTERVAL_SEC": 0.75,
+    "BUSY_FLAG_TIMEOUT_SEC": 6.0,
+    "YARA_RULE_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "hazard_rules.yar"),
+    "DB_FILE": "cybervision_buffer.db",
+    "PENDING_UPLOADS_DIR": os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending_cloud_uploads"),
+    "LOCAL_ARCHIVE_DIR": os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_hazard_backups"),
+    "GCP_BUCKET": "cybervision-forensic-bucket",
+    "CAMERA_SOURCES": [0, 1, 2, 3],
     "FRAME_WIDTH": 640,
-    "FRAME_HEIGHT": 300,
-    "JPEG_QUALITY": 70,
-    "FRAME_DELAY_SEC": 0.0,
+    "FRAME_HEIGHT": 360,
+    "JPEG_QUALITY": 65,
     "ANALYZE_EVERY_N_FRAMES": 12,
-    "CPU_THRESHOLD": 95,
-    "RAM_THRESHOLD": 90,
-    "ALERT_HISTORY_MAX": 100,
-    "METRICS_HISTORY_MAX": 150,
-    "LATENCY_HISTORY_MAX": 100,
-    "TOAST_DISPLAY_SECONDS": 6.0,
-    "CLOUD_UPLOAD_MIN_INTERVAL_SEC": 10.0,  # bounded cloud writes per hazard episode
-    "CLOUD_SYNC_RETRY_SEC": 5.0,
-    "CLOUD_WRITE_TIMEOUT_SEC": 10.0,
-    "VISUAL_SMOKE_MIN_RATIO": 0.055,
-    "VISUAL_SMOKE_MOTION_MIN_RATIO": 0.005,
-    "WEBRTC_AUTO_RECONNECT_AFTER_SEC": 9.0,
-    "YARA_RULE_PATH": "hazard_rules.yar",
-    # GCP Credentials & Bucket Configuration
-    "GCP_BUCKET": "cybervision_history",
-    "GCP_PROJECT_ID": "",  # read project from service-account credentials or secrets; never guess
-    "DB_FILE": os.path.join(_DATA_DIR, "cybervision_buffer.db"),
-    "PENDING_UPLOADS_DIR": os.path.join(_DATA_DIR, "pending_gcp_uploads"),
-    "YOLO_MODEL_PATH": os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "YOLO_dataset.pt",
-    ),
-    "YOLO_CONFIDENCE": 0.16,  # allow faint smoke proposals; fire has stricter class threshold
-    "YOLO_FIRE_CONFIDENCE": 0.35,
-    "YOLO_SMOKE_CONFIDENCE": 0.18,
-    "YOLO_IMAGE_SIZE": 416,  # 160 px removed too much detail for diffuse smoke
-    "YOLO_EVERY_N_FRAMES": 8,
-    "VISUAL_DETECT_EVERY_N_FRAMES": 1,  # preserve timely smoke fallback between YOLO runs
+    "VISUAL_DETECT_EVERY_N_FRAMES": 3,
+    "INFERENCE_TIMEOUT": 2.0,
+    "HISTORY_MAX_LEN": 50,
+    "CLOUD_UPLOAD_MIN_INTERVAL_SEC": 3.0,
+    "CLOUD_WRITE_TIMEOUT_SEC": 8.0,
+    "TOAST_DISPLAY_SECONDS": 4.0,
 }
 
-SEVERITY_STYLE = {
-    "NORMAL": {"score": 0, "icon": ":material/check_circle:", "color": "#30d158"},
-    "MEDIUM": {"score": 1, "icon": ":material/warning:", "color": "#ffd60a"},
-    "HIGH": {"score": 2, "icon": ":material/error:", "color": "#ff9500"},
-    "CRITICAL": {"score": 3, "icon": ":material/dangerous:", "color": "#ff3b30"},
-}
-
-BROWSER_MODE_LIVE = "Live stream"
-BROWSER_MODE_SNAPSHOT = "Snapshot"
-
-VLM_RESULT_QUEUE: queue.Queue = queue.Queue()
-YOLO_RESULT_QUEUE: queue.Queue = queue.Queue()
+BROWSER_MODE_LIVE = "Live camera stream"
+BROWSER_MODE_SNAPSHOT = "Take a photo (fallback)"
 
 EMPTY_YOLO_RESULT: Dict[str, Any] = {
     "detected": False,
     "detections": [],
     "highest_confidence": 0.0,
     "classes": [],
+    "annotated_frame": None,
+}
+
+SEVERITY_STYLE: Dict[str, Dict[str, Any]] = {
+    "NORMAL": {
+        "label": "NORMAL",
+        "color": "#16a34a",
+        "bg": "#f0fdf4",
+        "score": 0,
+    },
+    "MEDIUM": {
+        "label": "MEDIUM",
+        "color": "#ca8a04",
+        "bg": "#fefce8",
+        "score": 1,
+    },
+    "HIGH": {
+        "label": "HIGH",
+        "color": "#ea580c",
+        "bg": "#fff7ed",
+        "score": 2,
+    },
+    "CRITICAL": {
+        "label": "CRITICAL",
+        "color": "#dc2626",
+        "bg": "#fef2f2",
+        "score": 3,
+    },
 }
 
 
 # =============================================================================
-# OFFLINE SQLITE BUFFER & GCP FIRESTORE SYNC THREAD
+# ASYNC QUEUES, LOCKS & SHARED STATE
 # =============================================================================
-def init_db() -> None:
-    """Create both the retry queue and durable local hazard history."""
-    os.makedirs(os.path.dirname(os.path.abspath(CONFIG["DB_FILE"])), exist_ok=True)
-    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
-        conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("""CREATE TABLE IF NOT EXISTS pending_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp REAL, severity TEXT, description TEXT, camera_id TEXT,
-            synced INTEGER DEFAULT 0, event_uuid TEXT
-        )""")
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(pending_events)")}
-        if "event_uuid" not in cols:
-            conn.execute("ALTER TABLE pending_events ADD COLUMN event_uuid TEXT")
-        conn.execute("""CREATE TABLE IF NOT EXISTS hazard_history (
-            event_uuid TEXT PRIMARY KEY,
-            timestamp REAL NOT NULL,
-            severity TEXT NOT NULL,
-            description TEXT,
-            camera_id TEXT,
-            firestore_synced INTEGER NOT NULL DEFAULT 0,
-            storage_synced INTEGER NOT NULL DEFAULT 0
-        )""")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_hazard_history_timestamp ON hazard_history(timestamp)")
+VLM_RESULT_QUEUE: queue.Queue = queue.Queue()
+YOLO_RESULT_QUEUE: queue.Queue = queue.Queue()
+YOLO_INFERENCE_LOCK = threading.Lock()
+RESOURCE_LOAD_LOCK = threading.Lock()
+RESOURCE_DOWNSHIFT_HOLD_SEC = 10.0
+RESOURCE_LOAD: Dict[str, Any] = {
+    "level": 0,
+    "cpu": 0.0,
+    "ram": 0.0,
+    "updated_at": 0.0,
+    "cpu_host": 0.0,
+    "cpu_process": 0.0,
+    "downshift_since": 0.0,
+}
+
+CLOUD_STATUS_LOCK = threading.Lock()
+CLOUD_STATUS: Dict[str, Any] = {
+    "last_error": "",
+    "last_success": "",
+    "storage_error": "",
+    "storage_success": "",
+    "updated_at": 0.0,
+}
+CLOUD_CLIENTS_LOCK = threading.Lock()
+CLOUD_CLIENTS: Dict[str, Any] = {
+    "storage": None,
+    "firestore": None,
+}
+SYNC_WORKER_LOCK = threading.Lock()
+SYNC_WORKER_THREAD: Optional[threading.Thread] = None
 
 
-def save_event_locally(timestamp: float, severity: str, description: str,
-                       camera_id: str = "CAM_01", event_uuid: Optional[str] = None,
-                       cloud_enabled: bool = True) -> None:
-    """Atomically queue a hazard and keep a permanent event record on THIS server."""
-    event_uuid = event_uuid or uuid.uuid4().hex
-    init_db()
-    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
-        conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("""INSERT INTO pending_events
-            (timestamp, severity, description, camera_id, synced, event_uuid)
-            VALUES (?, ?, ?, ?, ?, ?)""",
-            (timestamp, severity, description, camera_id, 0 if cloud_enabled else 1,
-             event_uuid))
-        conn.execute("""INSERT OR IGNORE INTO hazard_history
-            (event_uuid, timestamp, severity, description, camera_id)
-            VALUES (?, ?, ?, ?, ?)""",
-            (event_uuid, timestamp, severity, description, camera_id))
-
-
-def read_local_hazard_history(limit: int = 150) -> pd.DataFrame:
-    """Read events that remain visible after their cloud queue entries are removed."""
-    init_db()
-    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
-        return pd.read_sql_query("""SELECT datetime(timestamp, 'unixepoch', 'localtime') AS timestamp,
-            severity, description, camera_id, firestore_synced, storage_synced
-            FROM hazard_history ORDER BY timestamp DESC LIMIT ?""", conn, params=(limit,))
-
-
-_WIFI_CHECK_CACHE: Dict[str, Any] = {"checked_at": 0.0, "online": False}
-_WIFI_CHECK_TTL_SECONDS = 15.0
-
-
-def is_wifi_connected(host: str = "storage.googleapis.com", port: int = 443,
-                      timeout: float = 1.5) -> bool:
-    """Advisory reachability only. NEVER gate cloud writes on a probe."""
-    now = time.time()
-    if now - _WIFI_CHECK_CACHE["checked_at"] < _WIFI_CHECK_TTL_SECONDS:
-        return bool(_WIFI_CHECK_CACHE["online"])
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            online = True
-    except OSError:
-        online = False
-    _WIFI_CHECK_CACHE.update(checked_at=now, online=online)
-    return online
+def _update_cloud_status(ok: bool, detail: str, service: str = "general") -> None:
+    with CLOUD_STATUS_LOCK:
+        CLOUD_STATUS["updated_at"] = time.time()
+        if service == "storage":
+            if ok:
+                CLOUD_STATUS["storage_success"] = detail
+                CLOUD_STATUS["storage_error"] = ""
+            else:
+                CLOUD_STATUS["storage_error"] = detail
+        if ok:
+            CLOUD_STATUS["last_success"] = detail
+            if service == "general" or not CLOUD_STATUS.get("storage_error"):
+                CLOUD_STATUS["last_error"] = ""
+        else:
+            CLOUD_STATUS["last_error"] = detail
+            LOG.warning("Cloud sync issue (%s): %s", service, detail)
 
 
 def get_cloud_runtime_clients() -> Tuple[Optional[Any], Optional[Any]]:
-    """Only returns pre-initialized clients. Safe on background worker threads."""
     with CLOUD_CLIENTS_LOCK:
-        return CLOUD_CLIENTS["storage"], CLOUD_CLIENTS["firestore"]
+        return CLOUD_CLIENTS.get("storage"), CLOUD_CLIENTS.get("firestore")
+
+
+def is_cloud_environment() -> bool:
+    if os.path.exists("/mount/src"):
+        return True
+    for var in ("STREAMLIT_SHARING_MODE", "STREAMLIT_RUNTIME_ENV", "IS_CLOUD_RUN", "K_SERVICE"):
+        if os.environ.get(var):
+            return True
+    try:
+        return not any(os.path.exists(f"/dev/video{i}") for i in range(4))
+    except Exception:
+        return False
+
+
+def is_wifi_connected(timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection(("8.8.8.8", 53), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+# =============================================================================
+# SQLITE OFFLINE-FIRST BUFFER & LOCAL BACKUP
+# =============================================================================
+def init_db() -> None:
+    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_uuid TEXT,
+                timestamp REAL,
+                severity TEXT,
+                description TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hazard_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_uuid TEXT UNIQUE,
+                timestamp REAL,
+                recorded_at TEXT,
+                severity TEXT,
+                description TEXT,
+                local_image_path TEXT,
+                local_json_path TEXT,
+                firestore_synced INTEGER DEFAULT 0,
+                storage_synced INTEGER DEFAULT 0
+            )
+            """
+        )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(pending_events)").fetchall()}
+        if "event_uuid" not in cols:
+            conn.execute("ALTER TABLE pending_events ADD COLUMN event_uuid TEXT")
+        hist_cols = {row[1] for row in conn.execute("PRAGMA table_info(hazard_history)").fetchall()}
+        for col_name, col_def in (
+            ("local_image_path", "TEXT"),
+            ("local_json_path", "TEXT"),
+            ("firestore_synced", "INTEGER DEFAULT 0"),
+            ("storage_synced", "INTEGER DEFAULT 0"),
+        ):
+            if col_name not in hist_cols:
+                conn.execute(f"ALTER TABLE hazard_history ADD COLUMN {col_name} {col_def}")
+
+
+def save_event_locally(
+    timestamp: float,
+    severity: str,
+    description: str,
+    event_uuid: Optional[str] = None,
+    cloud_enabled: bool = True,
+    local_image_path: str = "",
+    local_json_path: str = "",
+) -> None:
+    init_db()
+    recorded_at = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO hazard_history
+                (event_uuid, timestamp, recorded_at, severity, description, local_image_path, local_json_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (event_uuid, timestamp, recorded_at, severity, description, local_image_path, local_json_path),
+        )
+        if cloud_enabled:
+            conn.execute(
+                "INSERT INTO pending_events (event_uuid, timestamp, severity, description) VALUES (?, ?, ?, ?)",
+                (event_uuid, timestamp, severity, description),
+            )
 
 
 def pending_cloud_counts() -> Tuple[int, int]:
-    """Number of Firestore rows and complete image/JSON pairs awaiting upload."""
+    events = 0
     try:
-        with sqlite3.connect(CONFIG["DB_FILE"], timeout=10) as conn:
-            events = int(conn.execute(
-                "SELECT COUNT(*) FROM pending_events WHERE synced=0"
-            ).fetchone()[0])
-    except sqlite3.Error:
-        events = 0
-    directory = CONFIG["PENDING_UPLOADS_DIR"]
-    images = (sum(1 for name in os.listdir(directory) if name.endswith(".jpg")
-                  and os.path.isfile(os.path.join(directory, name[:-4] + ".json")))
-              if os.path.isdir(directory) else 0)
+        init_db()
+        with sqlite3.connect(CONFIG["DB_FILE"], timeout=5) as conn:
+            events = int(conn.execute("SELECT COUNT(*) FROM pending_events").fetchone()[0])
+    except Exception:
+        pass
+    images = 0
+    pending_dir = CONFIG["PENDING_UPLOADS_DIR"]
+    if os.path.isdir(pending_dir):
+        try:
+            images = sum(1 for name in os.listdir(pending_dir) if name.endswith(".jpg"))
+        except OSError:
+            pass
     return events, images
 
 
-def sync_cloud_once() -> None:
-    """Upload queued event JSON and image evidence to GCS; retain failures locally.
+def read_local_hazard_history(limit: int = 200) -> pd.DataFrame:
+    init_db()
+    with sqlite3.connect(CONFIG["DB_FILE"], timeout=10) as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT
+                recorded_at AS "Time",
+                severity AS "Severity",
+                description AS "Description",
+                CASE WHEN storage_synced = 1 THEN 'Synced' ELSE 'Local / Queued' END AS "GCS Status",
+                local_image_path AS "Local Snapshot",
+                event_uuid AS "Event ID"
+            FROM hazard_history
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            conn,
+            params=(limit,),
+        )
+    return df
 
-    Firestore is deliberately not required. SQLite is the durable local event
-    history and retry queue; Cloud Storage is the remote backup destination.
-    A queue row is removed only after GCS acknowledges its JSON upload.
-    """
-    if not CLOUD_SYNC_LOCK.acquire(blocking=False):
+
+def sync_cloud_once() -> None:
+    if not GCP_AVAILABLE:
         return
     try:
-        gcs_client, _ = get_cloud_runtime_clients()
-        if gcs_client is None:
-            _update_cloud_status(False,
-                "Cloud Storage client unavailable; local records retained for retry",
-                service="storage")
-            return
-
-        bucket = gcs_client.bucket(get_cloud_bucket_name())
-        with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
-            conn.execute("PRAGMA busy_timeout=15000")
-            rows = conn.execute("""SELECT id, timestamp, severity, description,
-                camera_id, event_uuid FROM pending_events WHERE synced=0
-                ORDER BY id LIMIT 50""").fetchall()
-
-        for event_id, ts, severity, description, camera_id, event_uuid in rows:
-            event_uuid = event_uuid or uuid.uuid4().hex
-            payload = {
-                "event_id": event_uuid,
-                "timestamp": ts,
-                "severity": severity,
-                "description": description or "",
-                "camera_id": camera_id or "CAM_01",
-                "backup_type": "hazard_event",
-            }
-            try:
-                # Stable object name makes retries idempotent (safe to overwrite).
-                bucket.blob(f"cybervision_alerts/{event_uuid}.json").upload_from_string(
-                    json.dumps(payload, ensure_ascii=False, default=str),
-                    content_type="application/json",
-                    timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"],
-                )
-                with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
-                    conn.execute("PRAGMA busy_timeout=15000")
-                    conn.execute("""UPDATE hazard_history SET storage_synced=1
-                        WHERE event_uuid=?""", (event_uuid,))
-                    conn.execute("DELETE FROM pending_events WHERE id=?", (event_id,))
-                _update_cloud_status(True, "Hazard event JSON uploaded to Cloud Storage",
-                                     service="storage")
-            except Exception as exc:
-                _update_cloud_status(False,
-                    f"Cloud Storage event upload: {type(exc).__name__}: {exc}",
-                    service="storage")
-                break
-
-        # Images and their richer detection metadata are uploaded independently.
-        # The JSON object may safely overwrite the compact event JSON above.
-        flush_pending_cloud_uploads(gcs_client)
+        gcs, _ = get_cloud_runtime_clients()
+        if gcs is not None:
+            flush_pending_cloud_uploads(gcs)
     except Exception as exc:
-        _update_cloud_status(False, f"Cloud sync error: {type(exc).__name__}: {exc}",
-                             service="storage")
-    finally:
-        CLOUD_SYNC_LOCK.release()
+        _update_cloud_status(False, f"Background sync error: {type(exc).__name__}: {exc}")
 
-def sync_worker_loop() -> None:
+
+def sync_worker() -> None:
     while True:
-        try:
-            sync_cloud_once()
-        except Exception as exc:
-            LOG.exception("Unexpected cloud worker failure: %s", exc)
-        time.sleep(CONFIG["CLOUD_SYNC_RETRY_SEC"])
-
-def _start_sync_thread_once() -> bool:
-    """One worker for the entire Streamlit process, with a persistent reference."""
-    init_db()
-    with CLOUD_CLIENTS_LOCK:
-        worker = CLOUD_CLIENTS.get("worker")
-        if worker is None or not worker.is_alive():
-            worker = threading.Thread(target=sync_worker_loop, daemon=True,
-                                      name="cybervision-sync")
-            CLOUD_CLIENTS["worker"] = worker
-            worker.start()
-    return True
+        time.sleep(5)
+        sync_cloud_once()
 
 
 def start_sync_thread() -> None:
-    """Initialize GCS credentials and start one automatic retry worker."""
-    configure_cloud_from_secrets()
-    gcs, _ = get_gcp_clients() if GCS_AVAILABLE else (None, None)
-    with CLOUD_CLIENTS_LOCK:
-        CLOUD_CLIENTS.update(storage=gcs, firestore=None)
-    # Always queue events locally; the worker retries GCS when credentials or
-    # network connectivity become available. No Firestore package/API required.
-    st.session_state.cloud_sync_enabled = True
-    if not GCS_AVAILABLE:
-        _update_cloud_status(False,
-            "google-cloud-storage is missing; events remain in local SQLite",
-            service="storage")
-    elif gcs is None:
-        with CLOUD_STATUS_LOCK:
-            last_failure = CLOUD_STATUS.get("last_error", "Cloud Storage client unavailable")
-        LOG.warning("Cloud Storage uploads will retry after configuration is repaired: %s",
-                    last_failure)
-    _start_sync_thread_once()
+    global SYNC_WORKER_THREAD
+    with SYNC_WORKER_LOCK:
+        if SYNC_WORKER_THREAD is not None and SYNC_WORKER_THREAD.is_alive():
+            return
+        thread = threading.Thread(target=sync_worker, daemon=True, name="cybervision-cloud-sync")
+        SYNC_WORKER_THREAD = thread
+        thread.start()
 
 
 # =============================================================================
-# SESSION STATE & THEME
+# PAGE SETUP
+# =============================================================================
+st.set_page_config(
+    page_title="CyberVision",
+    page_icon="🔥",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+# =============================================================================
+# SESSION STATE
 # =============================================================================
 def init_session_state() -> None:
-    defaults = {
-        "dark_mode": False,
-        "sound_enabled": True,
+    use_webrtc_default = is_cloud_environment() and WEBRTC_AVAILABLE
+    defaults: Dict[str, Any] = {
+        "active_page": "Dashboard",
         "camera_running": False,
-        "last_frame": None,
-        "last_frame_rgb": None,
+        "use_webrtc": use_webrtc_default,
+        "browser_cam_mode": BROWSER_MODE_LIVE,
+        "webrtc_connection_id": 0,
+        "webrtc_auto_reconnect_history": [],
+        "webrtc_unavailable_on_cloud": is_cloud_environment() and not WEBRTC_AVAILABLE,
+        "webrtc_ctx": None,
+        "_cam_holder": {},
         "last_snapshot_rgb": None,
         "_last_snapshot_sig": None,
+        "camera_started_at": 0.0,
+        "frames_received": 0,
         "last_resolution": "",
-        "frames_processed": 0,
-        "frames_received": 0,  # actual WebRTC callback frames, not analysis ticks
-        "last_analyzed_frame": 0,
-        "inference_count": 0,
-        "alert_history": deque(maxlen=CONFIG["ALERT_HISTORY_MAX"]),
-        "metrics_history": deque(maxlen=CONFIG["METRICS_HISTORY_MAX"]),
-        "latency_history": deque(maxlen=CONFIG["LATENCY_HISTORY_MAX"]),
-        "system_status": "STANDBY",
-        "vlm_context": "READY",
-        "last_error": "",
-        "last_public_notice": "",
-        # Automatic cloud-first event buffering, independent of connection state.
-        # Missing/expired credentials should not silently discard hazard backups.
+        "sound_enabled": True,
         "cloud_sync_enabled": True,
+        "frames_processed": 0,
+        "inference_count": 0,
         "fps": 0.0,
         "last_frame_time": time.time(),
-        "camera_started_at": 0.0,
+        "last_frame_rgb": None,
+        "last_error": "",
+        "last_public_notice": "",
+        "system_status": "HEALTHY",
+        "vlm_context": "ACTIVE",
+        "resource_throttle_level": 0,
         "latest_detection": None,
-        "last_visual_result": None,
+        "latest_vlm_text": "",
+        "vlm_in_progress": False,
         "yolo_severity": "NORMAL",
-        "yolo_detector": None,
         "yolo_detection": None,
         "yolo_detection_in_progress": False,
+        "yolo_detector": None,
         "last_vlm_candidate_frame": None,
-        "latest_vlm_text": "",
-        "alarm_active": False,
-        "vlm_in_progress": False,
-        "last_triggered_alert_ts": 0.0,
-        "last_cloud_upload_ts": 0.0,
-        "last_cloud_hazard_type": "",
-        "last_pipeline_ts": 0.0,
-        "last_local_pipeline_ts": 0.0,
-        "last_local_yolo_result": None,
         "visual_smoke_streak": 0,
         "visual_fire_streak": 0,
         "visual_prev_frame": None,
-        "resource_throttle_level": 0,
+        "last_visual_result": None,
+        "last_local_pipeline_ts": 0.0,
+        "last_local_yolo_result": None,
+        "last_cloud_upload_ts": 0.0,
+        "last_cloud_hazard_type": "",
+        "last_triggered_alert_ts": 0.0,
+        "alarm_active": False,
         "active_hazard_toast": None,
-        "active_page": "Dashboard",
-        "browser_cam_mode": BROWSER_MODE_LIVE,
-        "webrtc_ctx": None,
-        "webrtc_connection_id": 0,
-        "webrtc_auto_reconnect_history": [],
+        "alert_history": deque(maxlen=CONFIG["HISTORY_MAX_LEN"]),
+        "metrics_history": deque(maxlen=CONFIG["HISTORY_MAX_LEN"]),
+        "latency_history": deque(maxlen=CONFIG["HISTORY_MAX_LEN"]),
         "_frame_processing_busy": False,
         "_frame_processing_busy_since": 0.0,
     }
@@ -550,215 +468,194 @@ def init_session_state() -> None:
         if key not in st.session_state:
             st.session_state[key] = value
 
-    # Browser-mode selector was removed. Clear a stored Snapshot choice from
-    # earlier deployments before render_video_feed() runs on this rerun.
-    st.session_state.browser_cam_mode = BROWSER_MODE_LIVE
-
-    if "use_webrtc" not in st.session_state:
-        needs_browser_camera = is_cloud_environment() or not local_camera_available()
-        st.session_state.use_webrtc = needs_browser_camera and WEBRTC_AVAILABLE
-        st.session_state.webrtc_unavailable_on_cloud = needs_browser_camera and not WEBRTC_AVAILABLE
+    configure_cloud_from_secrets()
+    if GCP_AVAILABLE and get_cloud_runtime_clients()[0] is None:
+        get_gcp_clients()
 
 
+# =============================================================================
+# STYLING
+# =============================================================================
 def inject_custom_css() -> None:
-    bg = "#fff7ed"
-    panel_warm = "#fff3e6"
-    text = "#1f2937"
+    bg = "#fffbf5"
+    panel = "#ffffff"
+    panel_warm = "#fff7ed"
+    text = "#1c1917"
     muted = "#6b7280"
     accent = "#f97316"
     accent_dark = "#c2410c"
+    shadow = "0 14px 34px rgba(194,65,12,0.08)"
 
     st.markdown(
         f"""
         <style>
-        html, body, [data-testid="stAppViewContainer"], [data-testid="stHeader"], .stApp {{
-            background-color: {bg} !important;
-            background:
-                radial-gradient(circle at top left, rgba(249,115,22,0.18), transparent 32%),
-                linear-gradient(135deg, {bg} 0%, #ffffff 45%, #fff1e6 100%) !important;
-            color: {text} !important;
-        }}
-
-        /* Keep live elements fully visible while a fragment reruns */
-        div[data-testid="stFragment"],
-        [data-testid="stFragment"] > div,
-        div[data-testid="stElementContainer"],
-        div[data-testid="stImage"],
-        div[data-testid="stImage"] img,
-        [data-stale="true"],
-        [data-stale="true"] * {{
-            opacity: 1 !important;
-            visibility: visible !important;
-            transition: none !important;
-            filter: none !important;
-            animation: none !important;
-        }}
-
-        .main .block-container {{
-            padding-top: 0.4rem;
-            padding-bottom: 1rem;
-            max-width: 1600px;
-        }}
-
-        div[data-testid="stVerticalBlock"] {{
-            gap: 0.55rem !important;
-        }}
-
-        [data-testid="stAlert"] {{
-            padding: 0.5rem 0.9rem !important;
-            margin-bottom: 0 !important;
-        }}
-
-        div[data-baseweb="select"] {{
-            border-radius: 14px !important;
-        }}
-
-        div[data-baseweb="select"] > div {{
-            background: rgba(255,255,255,0.95) !important;
-            border: none !important;
-            color: {accent_dark} !important;
-        }}
-
-        [data-testid="stSidebar"] {{
-            background: linear-gradient(180deg, #ffffff 0%, {panel_warm} 100%) !important;
-            border-right: none !important;
-        }}
-
-        [data-testid="stSidebar"] h1,
-        [data-testid="stSidebar"] h2,
-        [data-testid="stSidebar"] h3 {{
-            color: {accent_dark} !important;
-            font-weight: 900 !important;
-        }}
-
-        h1, h2, h3, h4, h5, h6, p, label, span {{
+        .stApp {{
+            background: radial-gradient(circle at top right, #ffedd5 0%, {bg} 42%, #ffffff 100%);
             color: {text};
+        }}
+
+        header[data-testid="stHeader"] {{
+            background: transparent !important;
+        }}
+
+        [data-testid="stAppViewContainer"] > .main .block-container {{
+            padding-top: 1.6rem;
+            padding-bottom: 1.5rem;
+            padding-left: 2rem;
+            padding-right: 2rem;
+            max-width: 100%;
+        }}
+
+        .hero-box {{
+            background: {panel};
+            border-radius: 22px;
+            padding: 1.2rem 1.4rem;
+            box-shadow: {shadow};
+            margin-bottom: 1rem;
+        }}
+
+        .hero-title {{
+            font-size: 1.85rem;
+            font-weight: 900;
+            letter-spacing: -0.02em;
+            color: {accent_dark};
+            margin: 0;
+        }}
+
+        .hero-sub {{
+            color: {muted};
+            margin-top: 0.25rem;
+            font-size: 0.96rem;
+        }}
+
+        .card {{
+            background: {panel};
+            border-radius: 18px;
+            padding: 1rem 1.1rem;
+            box-shadow: {shadow};
+            margin-bottom: 0.8rem;
+        }}
+
+        .status-box {{
+            background: {panel};
+            border-radius: 18px;
+            padding: 1rem 1.15rem;
+            box-shadow: {shadow};
+            margin-bottom: 0.9rem;
+        }}
+
+        .badge {{
+            display: inline-block;
+            padding: 0.24rem 0.72rem;
+            border-radius: 999px;
+            font-weight: 800;
+            font-size: 0.76rem;
+            letter-spacing: 0.04em;
         }}
 
         .muted {{
             color: {muted};
-        }}
-
-        div[data-testid="stMetric"] {{
-            background: rgba(255,255,255,0.94);
-            border: none !important;
-            border-radius: 12px;
-            padding: 0.3rem 0.5rem;
-            height: 84px;
-            min-height: 84px;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            box-shadow: 0 6px 14px rgba(249,115,22,0.08);
-        }}
-
-        div[data-testid="stMetricValue"] {{
-            color: {accent_dark};
-            font-weight: 900;
-            font-size: 1.25rem !important;
-        }}
-
-        div[data-testid="stMetricDelta"] {{
-            background: rgba(107, 114, 128, 0.12) !important;
-            border-radius: 999px !important;
-            padding: 0.05rem 0.5rem !important;
-            width: fit-content;
-        }}
-
-        div[data-testid="stMetricDelta"],
-        div[data-testid="stMetricDelta"] svg,
-        div[data-testid="stMetricDelta"] span {{
-            color: {muted} !important;
-            fill: {muted} !important;
-        }}
-
-        .stButton > button,
-        .stDownloadButton > button {{
-            border-radius: 14px;
-            font-weight: 800;
-            border: 1px solid #fb923c;
-            background: linear-gradient(135deg, #fff7ed, #ffedd5);
-            color: {accent_dark};
-            box-shadow: 0 8px 18px rgba(249,115,22,0.12);
-            transition: all 0.18s ease-in-out;
-        }}
-
-        .stButton > button:hover,
-        .stDownloadButton > button:hover {{
-            background: linear-gradient(135deg, #fed7aa, #fdba74);
-            color: #7c2d12;
-            border-color: {accent};
-            transform: translateY(-1px);
+            font-size: 0.84rem;
         }}
 
         .hazard-toast {{
             position: fixed;
-            top: 4.5rem;
-            right: 1.1rem;
-            z-index: 1000000;
-            background: #ffffff;
-            border: none;
-            border-left: 7px solid {accent};
-            border-radius: 18px;
-            box-shadow: 0 18px 40px rgba(15, 23, 42, 0.22);
-            padding: 1.1rem 1.3rem;
-            width: auto;
-            min-width: 340px;
-            max-width: 420px;
+            top: 22px;
+            right: 22px;
+            width: 390px;
+            max-width: calc(100vw - 32px);
+            z-index: 999999;
+            background: #dc2626;
+            color: #ffffff;
+            border-radius: 14px;
+            padding: 16px 18px;
+            box-shadow: 0 22px 45px rgba(220, 38, 38, 0.45);
+            border: 2px solid #fecaca;
+            animation: pulseAlert 0.9s infinite alternate;
         }}
 
-        .hazard-toast .toast-title {{
-            font-weight: 700;
+        .toast-title {{
+            font-size: 1.18rem;
+            font-weight: 900;
+            letter-spacing: 0.04em;
+            margin-bottom: 8px;
+            text-transform: uppercase;
+        }}
+
+        .toast-line {{
             font-size: 0.95rem;
-            color: #1f2937;
-            margin-top: 0.1rem;
-        }}
-
-        .hazard-toast .toast-line {{
+            line-height: 1.38;
             font-weight: 600;
-            font-size: 0.92rem;
-            line-height: 1.5;
-            margin-top: 0.4rem;
-            white-space: normal;
-            word-break: break-word;
-            overflow-wrap: break-word;
+            margin-bottom: 5px;
         }}
 
-        .hazard-toast .toast-detection {{
-            color: #2563eb;
-        }}
-
-        .hazard-toast .toast-action {{
-            color: #1f2937;
-            font-weight: 800;
-        }}
-
-        .hazard-toast .toast-meta {{
-            color: {muted};
+        .toast-meta {{
+            margin-top: 9px;
+            padding-top: 7px;
+            border-top: 1px solid rgba(255, 255, 255, 0.28);
             font-size: 0.8rem;
-            margin-top: 0.45rem;
+            opacity: 0.95;
         }}
 
-        [data-testid="stSidebarContent"] {{
-            display: flex !important;
-            flex-direction: column !important;
-            height: 100% !important;
+        @keyframes pulseAlert {{
+            from {{
+                transform: scale(1);
+                box-shadow: 0 18px 40px rgba(220, 38, 38, 0.45);
+            }}
+            to {{
+                transform: scale(1.015);
+                box-shadow: 0 24px 55px rgba(220, 38, 38, 0.72);
+            }}
         }}
 
-        [data-testid="stSidebar"] div:has(.st-key-sidebar_bottom_block):not(.st-key-sidebar_bottom_block) {{
+        [data-testid="stMetric"] {{
+            background: {panel};
+            border-radius: 16px;
+            padding: 0.65rem 0.75rem;
+            box-shadow: {shadow};
+        }}
+
+        .stButton > button {{
+            border-radius: 12px !important;
+            border: 1px solid rgba(249,115,22,0.22) !important;
+            font-weight: 700 !important;
+            transition: all 0.2s ease !important;
+        }}
+
+        .stButton > button:hover {{
+            border-color: {accent} !important;
+            color: {accent_dark} !important;
+            transform: translateY(-1px);
+        }}
+
+        section[data-testid="stSidebar"] {{
+            background: {panel_warm};
+            border-right: none !important;
+            box-shadow: 4px 0 24px rgba(194,65,12,0.06);
+        }}
+
+        section[data-testid="stSidebar"] > div:first-child {{
+            padding-top: 1.2rem;
+            padding-bottom: 1rem;
+            padding-left: 1rem;
+            padding-right: 1rem;
+        }}
+
+        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{
             display: flex !important;
             flex-direction: column !important;
+            min-height: calc(100vh - 2.4rem) !important;
+        }}
+
+        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] > div,
+        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] > div > div {{
             flex: 1 1 auto !important;
-            min-height: 0 !important;
-        }}
-
-        [data-testid="stSidebarUserContent"] {{
-            padding-bottom: 0.6rem !important;
+            display: flex !important;
+            flex-direction: column !important;
         }}
 
         .st-key-sidebar_bottom_block {{
             margin-top: auto !important;
-            flex: 0 0 auto !important;
             position: sticky !important;
             bottom: 0 !important;
             background: {panel_warm} !important;
@@ -1056,9 +953,6 @@ def inject_custom_css() -> None:
             color: {accent_dark};
         }}
 
-        /* BROWSER CAMERA: the WebRTC <video> IS the live display. The processor
-           draws the YOLO boxes + HUD onto the frames, so the browser plays a
-           real video stream: no st.image churn, no flicker. */
         .st-key-webrtc_transport {{
             width: 100% !important;
         }}
@@ -1167,7 +1061,6 @@ def dispatch_hazard_alerts(severity_str: str, hazard_title: str) -> None:
         "action_line": "Please evacuate from the area immediately.",
         "checked_time": datetime.now().strftime("%H:%M:%S"),
         "triggered_at": now,
-        # CRITICAL uses the looping siren instead of the one-shot beep.
         "beep": severity_norm != "CRITICAL",
     }
 
@@ -1209,17 +1102,10 @@ def render_custom_hazard_toast() -> None:
 class SystemMonitor:
     @staticmethod
     def get_metrics() -> Dict[str, Any]:
-        """Display the exact SAME cached readings that control throttling.
-
-        Calling psutil.cpu_percent() from multiple Streamlit fragments previously
-        disturbed the nonblocking psutil sampling baseline in the WebRTC worker,
-        intermittently clearing L2 even when CPU remained saturated.
-        """
         with RESOURCE_LOAD_LOCK:
             cpu = float(RESOURCE_LOAD["cpu"])
             ram = float(RESOURCE_LOAD["ram"])
-        metrics = {"time": datetime.now().strftime("%H:%M:%S"),
-                   "cpu": cpu, "ram": ram}
+        metrics = {"time": datetime.now().strftime("%H:%M:%S"), "cpu": cpu, "ram": ram}
         try:
             st.session_state.metrics_history.append(metrics)
         except Exception:
@@ -1229,15 +1115,13 @@ class SystemMonitor:
 
 class ResourceGovernor:
     @staticmethod
-    def _publish_pressure(cpu: float, ram: float, sampled_at: float,
-                          cpu_host: Optional[float] = None,
-                          cpu_process: Optional[float] = None) -> int:
-        """Publish measured pressure, with hysteresis against one clean sample.
-
-        Escalate instantly; downshift only after 4 seconds of continuously lower
-        pressure. This protects the server from bouncing L2 -> L0 -> L2 while
-        inference/encoding compete for CPU time.
-        """
+    def _publish_pressure(
+        cpu: float,
+        ram: float,
+        sampled_at: float,
+        cpu_host: Optional[float] = None,
+        cpu_process: Optional[float] = None,
+    ) -> int:
         cpu = max(0.0, min(100.0, float(cpu)))
         ram = max(0.0, min(100.0, float(ram)))
         requested = 2 if cpu >= 90.0 or ram >= 90.0 else (1 if cpu >= 75.0 or ram >= 80.0 else 0)
@@ -1262,27 +1146,33 @@ class ResourceGovernor:
             if cpu_process is not None:
                 RESOURCE_LOAD["cpu_process"] = float(cpu_process)
         if level != previous:
-            LOG.warning("Adaptive throttling L%d -> L%d; CPU %.2f%%, RAM %.2f%%; "
-                        "YOLO every %.1fs, pipeline every %.1fs, input %dpx, "
-                        "WebRTC overlays %s",
-                        previous, level, cpu, ram,
-                        (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 4.5, 8.0)[level],
-                        (1.0, 2.0, 3.5)[level],
-                        (CONFIG["YOLO_IMAGE_SIZE"], 320, 256)[level],
-                        "suspended (raw pass-through)" if level == 2 else "enabled")
+            LOG.warning(
+                "Adaptive throttling L%d -> L%d; CPU %.2f%%, RAM %.2f%%; "
+                "YOLO every %.1fs, pipeline every %.1fs, input %dpx, "
+                "WebRTC overlays %s",
+                previous,
+                level,
+                cpu,
+                ram,
+                (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 4.5, 8.0)[level],
+                (1.0, 2.0, 3.5)[level],
+                (CONFIG["YOLO_IMAGE_SIZE"], 320, 256)[level],
+                "suspended (raw pass-through)" if level == 2 else "enabled",
+            )
         return level
 
     @staticmethod
     def update_from_metrics(metrics: Dict[str, Any]) -> int:
-        """Accept a controlled sample (also useful in testing); not used by UI."""
         level = ResourceGovernor._publish_pressure(
-            float(metrics.get("cpu", 0.0)), float(metrics.get("ram", 0.0)), time.monotonic())
+            float(metrics.get("cpu", 0.0)),
+            float(metrics.get("ram", 0.0)),
+            time.monotonic(),
+        )
         st.session_state.resource_throttle_level = level
         return level
 
     @staticmethod
     def check_resource_pressure() -> None:
-        # Never re-sample or overwrite the shared resource worker's readings.
         level = ResourceGovernor.level()
         st.session_state.resource_throttle_level = level
         st.session_state.system_status = "RESOURCE_PRESSURE" if level else "HEALTHY"
@@ -1292,12 +1182,12 @@ class ResourceGovernor:
         st.session_state.last_public_notice = (
             f"Adaptive throttling L{level}: CPU={cpu:.2f}%, RAM={ram:.2f}%. "
             "YOLO, sampling, and analysis frequency are reduced."
-            if level else ""
+            if level
+            else ""
         )
 
     @staticmethod
     def poll_runtime_pressure() -> int:
-        """Read-only and nonblocking: safe on every WebRTC recv() call."""
         return ResourceGovernor.level()
 
     @staticmethod
@@ -1307,8 +1197,6 @@ class ResourceGovernor:
 
     @staticmethod
     def yolo_interval() -> float:
-        # Keep smoke/fire detection active even at L2, but run expensive model
-        # inference less frequently when the hosted CPU is saturated.
         return (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 4.5, 8.0)[ResourceGovernor.level()]
 
     @staticmethod
@@ -1321,15 +1209,10 @@ class ResourceGovernor:
 
     @staticmethod
     def yolo_result_ttl() -> float:
-        # Keep the last YOLO result long enough for one throttled analysis
-        # tick, but do not leave a stale fire/smoke result up for the full
-        # inference interval if the camera scene has already changed.
-        return max(CONFIG["WEBRTC_YOLO_RESULT_TTL_SEC"],
-                   ResourceGovernor.pipeline_interval() + 1.0)
+        return max(CONFIG["WEBRTC_YOLO_RESULT_TTL_SEC"], ResourceGovernor.pipeline_interval() + 1.0)
 
     @staticmethod
     def yolo_image_size() -> int:
-        # YOLO needs multiples of 32. Smaller tiles reduce model FLOPs.
         return (CONFIG["YOLO_IMAGE_SIZE"], 320, 256)[ResourceGovernor.level()]
 
     @staticmethod
@@ -1338,20 +1221,17 @@ class ResourceGovernor:
 
 
 def _allocated_cpu_cores() -> float:
-    """CPU limit for the deployed container (psutil host totals may mislead)."""
     try:
         allowed = float(len(os.sched_getaffinity(0)))
     except (AttributeError, OSError):
         allowed = float(os.cpu_count() or 1)
     try:
-        # Streamlit Community Cloud and other Linux hosts often use cgroup v2.
         with open("/sys/fs/cgroup/cpu.max", encoding="utf-8") as cpu_max:
             quota, period = cpu_max.read().split()[:2]
         if quota != "max" and float(period) > 0:
             allowed = min(allowed, float(quota) / float(period))
     except (OSError, ValueError, IndexError):
         try:
-            # Fall back to cgroup v1 where present.
             with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", encoding="utf-8") as f:
                 quota = float(f.read().strip())
             with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", encoding="utf-8") as f:
@@ -1364,11 +1244,9 @@ def _allocated_cpu_cores() -> float:
 
 
 def _cgroup_memory_percent() -> float:
-    """Account for hosted-container memory quotas hidden by psutil host RAM."""
     candidates = (
         ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
-        ("/sys/fs/cgroup/memory/memory.usage_in_bytes",
-         "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
     )
     for usage_path, limit_path in candidates:
         try:
@@ -1387,11 +1265,6 @@ def _cgroup_memory_percent() -> float:
 
 
 def _resource_monitor_loop() -> None:
-    """Single sampler; prevents cross-thread CPU baselines from erasing L2.
-
-    Uses the busier of host load and this app's CPU-quota-normalized load, so a
-    1-vCPU hosted app throttles even if the physical host has idle cores.
-    """
     process = psutil.Process(os.getpid())
     cores = _allocated_cpu_cores()
     last_time = time.monotonic()
@@ -1402,8 +1275,6 @@ def _resource_monitor_loop() -> None:
         last_used = 0.0
     while True:
         try:
-            # Only this thread calls psutil.cpu_percent. Blocking samples make
-            # the measurement meaningful and never delay WebRTC callbacks.
             host_cpu = float(psutil.cpu_percent(interval=1.0))
             now = time.monotonic()
             times = process.cpu_times()
@@ -1411,11 +1282,14 @@ def _resource_monitor_loop() -> None:
             elapsed = max(now - last_time, 0.001)
             proc_cpu = 100.0 * max(0.0, used - last_used) / (elapsed * cores)
             last_used, last_time = used, now
-            ram = max(float(psutil.virtual_memory().percent),
-                      _cgroup_memory_percent())
+            ram = max(float(psutil.virtual_memory().percent), _cgroup_memory_percent())
             ResourceGovernor._publish_pressure(
-                max(host_cpu, proc_cpu), ram, now,
-                cpu_host=host_cpu, cpu_process=proc_cpu)
+                max(host_cpu, proc_cpu),
+                ram,
+                now,
+                cpu_host=host_cpu,
+                cpu_process=proc_cpu,
+            )
         except Exception as exc:
             LOG.warning("Resource sampler failed: %s: %s", type(exc).__name__, exc)
             time.sleep(1.0)
@@ -1423,18 +1297,16 @@ def _resource_monitor_loop() -> None:
 
 @st.cache_resource(show_spinner=False)
 def _shared_resource_monitor_state() -> Dict[str, Any]:
-    """Persist metrics AND the sampling thread across Streamlit script reruns.
-
-    A cached thread with an uncached module-level RESOURCE_LOAD dictionary wrote
-    into the previous script run's globals, leaving the new UI showing 0.00%.
-    Both the producer and the UI must use these same shared objects.
-    """
     return {
         "lock": threading.Lock(),
         "start_lock": threading.Lock(),
         "load": {
-            "level": 0, "cpu": 0.0, "ram": 0.0, "updated_at": 0.0,
-            "cpu_host": 0.0, "cpu_process": 0.0,
+            "level": 0,
+            "cpu": 0.0,
+            "ram": 0.0,
+            "updated_at": 0.0,
+            "cpu_host": 0.0,
+            "cpu_process": 0.0,
             "downshift_since": 0.0,
         },
         "thread": None,
@@ -1445,8 +1317,6 @@ def start_resource_monitor() -> None:
     global RESOURCE_LOAD, RESOURCE_LOAD_LOCK
 
     shared = _shared_resource_monitor_state()
-    # Rebind on EACH script rerun, including when another browser session opens.
-    # The already-running sampler uses this exact same cached dict and lock.
     RESOURCE_LOAD = shared["load"]
     RESOURCE_LOAD_LOCK = shared["lock"]
 
@@ -1455,16 +1325,16 @@ def start_resource_monitor() -> None:
         if worker is not None and worker.is_alive():
             return
 
-        # Immediately populate the values so the first render doesn't show the
-        # uninitialized 0% placeholders. The worker takes over after startup.
-        # This is the only foreground sample; no samples run in fragments/video.
         try:
             host_cpu = float(psutil.cpu_percent(interval=0.1))
-            ram = max(float(psutil.virtual_memory().percent),
-                      _cgroup_memory_percent())
+            ram = max(float(psutil.virtual_memory().percent), _cgroup_memory_percent())
             ResourceGovernor._publish_pressure(
-                host_cpu, ram, time.monotonic(),
-                cpu_host=host_cpu, cpu_process=0.0)
+                host_cpu,
+                ram,
+                time.monotonic(),
+                cpu_host=host_cpu,
+                cpu_process=0.0,
+            )
         except (psutil.Error, OSError, ValueError) as exc:
             LOG.warning("Initial resource reading failed: %s", exc)
 
@@ -1477,27 +1347,28 @@ def start_resource_monitor() -> None:
         worker.start()
 
 
-def draw_browser_camera_hud(frame_bgr: np.ndarray, fps: float, yolo_detected: bool,
-                            inference_count: int, severity: str,
-                            throttle_level: int) -> np.ndarray:
-    """Compact, directly-on-video HUD matching the original 3×3 camera tile.
-
-    CAM_01 [LIVE]
-    FPS: <fps> | YOLO: CLEAR/DETECTED
-    INF: <count> | STATUS: <severity>
-
-    The adaptive governor stays operational, but is no longer printed over
-    the footage. No translucent rectangle is created per frame.
-    """
+def draw_browser_camera_hud(
+    frame_bgr: np.ndarray,
+    fps: float,
+    yolo_detected: bool,
+    inference_count: int,
+    severity: str,
+    throttle_level: int,
+) -> np.ndarray:
     if frame_bgr is None or frame_bgr.size == 0:
         return frame_bgr
     h, w = frame_bgr.shape[:2]
     severity = str(severity or "NORMAL").upper()
     if severity not in SEVERITY_STYLE:
         severity = "NORMAL"
-    color = (0, 0, 255) if severity == "CRITICAL" else (
-        (0, 140, 255) if severity == "HIGH" else
-        (0, 230, 255) if severity == "MEDIUM" else (0, 255, 0)
+    color = (
+        (0, 0, 255)
+        if severity == "CRITICAL"
+        else (
+            (0, 140, 255)
+            if severity == "HIGH"
+            else (0, 230, 255) if severity == "MEDIUM" else (0, 255, 0)
+        )
     )
     font = cv2.FONT_HERSHEY_SIMPLEX
     lines = (
@@ -1505,20 +1376,23 @@ def draw_browser_camera_hud(frame_bgr: np.ndarray, fps: float, yolo_detected: bo
         (f"FPS: {fps:.1f} | YOLO: {'DETECTED' if yolo_detected else 'CLEAR'}", (0, 255, 0)),
         (f"INF: {inference_count} | STATUS: {severity}", color),
     )
-    # Browser camera samples are fresh, unannotated frames. Inpainting this
-    # region on every received frame was a costly and unnecessary CPU hotspot.
-    # The original CAM_01 HUD text remains identical at L0/L1.
 
     for row, (message, text_color) in enumerate(lines):
         x, y = 9, 19 + row * 22
         if y >= h:
             break
-        # Use a single unoutlined draw. LINE_8 gives the thin camera title a
-        # clean edge without the dark antialias halo seen after WebRTC scaling.
         font_scale = (0.42 if row == 0 else 0.50) if w >= 320 else 0.36
         thickness = 1 if row == 0 else 2
-        cv2.putText(frame_bgr, message, (x, y), font, font_scale,
-                    text_color, thickness, cv2.LINE_8 if row == 0 else cv2.LINE_AA)
+        cv2.putText(
+            frame_bgr,
+            message,
+            (x, y),
+            font,
+            font_scale,
+            text_color,
+            thickness,
+            cv2.LINE_8 if row == 0 else cv2.LINE_AA,
+        )
     return frame_bgr
 
 
@@ -1526,15 +1400,8 @@ def draw_browser_camera_hud(frame_bgr: np.ndarray, fps: float, yolo_detected: bo
 # BROWSER CAMERA (WEBRTC)
 # =============================================================================
 if WEBRTC_AVAILABLE:
+
     class BrowserCameraProcessor(VideoProcessorBase):
-        """Keep AI inference off the real-time video callback.
-
-        The browser sends a small 320x240 stream; each received frame gets only
-        the compact HUD and optional cached YOLO boxes. An occasional sampled
-        frame goes to the asynchronous detector, never blocking recv().
-        No Streamlit calls occur on the WebRTC worker threads.
-        """
-
         def __init__(self, detector=None) -> None:
             self._lock = threading.Lock()
             self._detector = detector
@@ -1556,14 +1423,14 @@ if WEBRTC_AVAILABLE:
             self._last_render_error_log = 0.0
 
         def _yolo_worker(self, img: np.ndarray) -> None:
+            result = None
             try:
                 result = self._detector.detect(img)
             except Exception as exc:
                 result = {**EMPTY_YOLO_RESULT, "error": str(exc)}
             finally:
-                # Even if inference raises, allow the next scheduled sample.
                 with self._lock:
-                    if "result" in locals():
+                    if result is not None:
                         self._yolo_result = result
                         self._yolo_result_ts = time.monotonic()
                         self._inference_count += 1
@@ -1572,14 +1439,11 @@ if WEBRTC_AVAILABLE:
                     self._yolo_busy = False
 
         def set_analysis_severity(self, severity: str) -> None:
-            """Called by Streamlit pipeline, not by a WebRTC worker."""
             with self._lock:
                 self._analysis_severity = severity if severity in SEVERITY_STYLE else "NORMAL"
 
         def recv(self, frame):
             now = time.monotonic()
-            # Sample only at the governor's cadence, without delaying the live
-            # video or relying on a Streamlit UI fragment to apply throttling.
             throttle_level = ResourceGovernor.poll_runtime_pressure()
             sample_interval = ResourceGovernor.sample_interval()
             with self._lock:
@@ -1602,7 +1466,6 @@ if WEBRTC_AVAILABLE:
             sample = None
             if needs_sample:
                 try:
-                    # Copy a detection/analysis sample no more than 2.5 times/s at L0.
                     sample = frame.to_ndarray(format="bgr24")
                 except Exception as exc:
                     sample = None
@@ -1614,11 +1477,10 @@ if WEBRTC_AVAILABLE:
             if sample is not None:
                 with self._lock:
                     self._latest_frame = sample
-                    # Sample timestamp reflects when the video was received, not
-                    # when the Streamlit analysis fragment next polls it.
                     self._last_sample_ts = now
                     if (
-                        self._detector is not None and self._detector.available
+                        self._detector is not None
+                        and self._detector.available
                         and not self._yolo_busy
                         and now - self._last_yolo_start >= ResourceGovernor.yolo_interval()
                     ):
@@ -1627,38 +1489,31 @@ if WEBRTC_AVAILABLE:
                         start_yolo = True
                 if start_yolo:
                     try:
-                        threading.Thread(target=self._yolo_worker, args=(sample,),
-                                         daemon=True, name="cybervision-yolo").start()
+                        threading.Thread(
+                            target=self._yolo_worker,
+                            args=(sample,),
+                            daemon=True,
+                            name="cybervision-yolo",
+                        ).start()
                     except RuntimeError as exc:
-                        # Resource-constrained hosts can reject new threads.
-                        # Preserve the WebRTC stream even when YOLO cannot start.
                         with self._lock:
                             self._yolo_busy = False
                         LOG.warning("YOLO background thread unavailable: %s", exc)
 
-            # CRITICAL (L2): avoid a second decode + frame allocation + OpenCV
-            # draw/encode path on *every* camera frame. Forward the original
-            # PyAV frame directly. The detector above still gets scheduled
-            # samples; alarm/logging stay active in the Streamlit pipeline.
-            # Temporary HUD / YOLO box suspension is a deliberate CPU-saving
-            # tradeoff, not a camera disconnect or an inference shutdown.
             if throttle_level >= 2:
                 return frame
 
-            # L0/L1: retain the original live video overlay. Rendering errors
-            # must never interrupt browser camera playback.
             try:
-                # Decoding is required for a HUD embedded in a SENDRECV video.
-                # The smaller capture avoids repeated 480x360 frame transformations.
-                # On sampled frames, the async model may still be reading sample;
-                # copy once to keep the model input immutable.
                 out = sample.copy() if sample is not None else frame.to_ndarray(format="bgr24")
                 if yolo and yolo.get("detections"):
-                    # Draw directly to the output array instead of making another copy.
                     YOLOFireSmokeDetector.draw_boxes_in_place(out, yolo)
                 out = draw_browser_camera_hud(
-                    out, self._fps, bool(yolo and yolo.get("detected")),
-                    inference_count, hud_severity, ResourceGovernor.level()
+                    out,
+                    self._fps,
+                    bool(yolo and yolo.get("detected")),
+                    inference_count,
+                    hud_severity,
+                    ResourceGovernor.level(),
                 )
                 new_frame = av.VideoFrame.from_ndarray(out, format="bgr24")
                 new_frame.pts = frame.pts
@@ -1671,11 +1526,11 @@ if WEBRTC_AVAILABLE:
                 return frame
 
         def snapshot(self):
-            """Copy a recent sample and its YOLO result for Streamlit analysis."""
             with self._lock:
                 now = time.monotonic()
                 if (
-                    self._ended or self._latest_frame is None
+                    self._ended
+                    or self._latest_frame is None
                     or now - self._last_sample_ts > CONFIG["WEBRTC_FRAME_MAX_AGE_SEC"]
                     or now - self._last_frame_ts > CONFIG["WEBRTC_FRAME_MAX_AGE_SEC"]
                 ):
@@ -1688,8 +1543,7 @@ if WEBRTC_AVAILABLE:
             with self._lock:
                 return {
                     "frames_received": self.frames_received,
-                    "age_sec": (time.monotonic() - self._last_frame_ts)
-                               if self._last_frame_ts else None,
+                    "age_sec": (time.monotonic() - self._last_frame_ts) if self._last_frame_ts else None,
                     "ended": self._ended,
                     "yolo_busy": self._yolo_busy,
                     "inference_count": self._inference_count,
@@ -1697,7 +1551,6 @@ if WEBRTC_AVAILABLE:
                 }
 
         def on_ended(self) -> None:
-            # Streamlit user state is inaccessible from WebRTC callback threads.
             with self._lock:
                 self._ended = True
                 self._latest_frame = None
@@ -1709,7 +1562,6 @@ else:
 
 
 def _get_browser_processor():
-    """Find the live processor (the factory records it in a per-session dict)."""
     processor = (st.session_state.get("_cam_holder") or {}).get("proc")
     if processor is None:
         ctx = st.session_state.get("webrtc_ctx")
@@ -1742,13 +1594,18 @@ def _get_metered_credentials() -> Tuple[Optional[str], Optional[str]]:
 # =============================================================================
 # GOOGLE CLOUD CREDENTIALS
 # =============================================================================
-def _get_gcp_service_account_info() -> Optional[dict]:
-    """Read a *service account*, not the Google OAuth login client in [auth.google].
+def _normalize_service_account(info: dict) -> dict:
+    result = dict(info)
+    key = result.get("private_key")
+    if isinstance(key, str):
+        key = key.strip().replace("\\n", "\n")
+        if "PASTE_YOUR_NEW_PRIVATE_KEY" in key or "REPLACE_WITH" in key:
+            raise ValueError("private_key in secrets.toml still contains placeholder text")
+        result["private_key"] = key
+    return result
 
-    Supports GCP_SERVICE_ACCOUNT_JSON (JSON string or TOML inline table),
-    [gcp_service_account], [GCP_SERVICE_ACCOUNT], [service_account], and
-    common alternative names. Do not log or display service-account keys.
-    """
+
+def _get_gcp_service_account_info() -> Optional[dict]:
     raw = _get_secret("GCP_SERVICE_ACCOUNT_JSON")
     if raw:
         try:
@@ -1756,47 +1613,51 @@ def _get_gcp_service_account_info() -> Optional[dict]:
             if isinstance(value, dict):
                 return _normalize_service_account(value)
         except (ValueError, TypeError) as exc:
-            _update_cloud_status(False,
-                f"GCP_SERVICE_ACCOUNT_JSON is not valid JSON/table: {type(exc).__name__}")
+            _update_cloud_status(
+                False,
+                f"GCP_SERVICE_ACCOUNT_JSON is not valid JSON/table: {type(exc).__name__}",
+                service="storage",
+            )
             return None
     try:
-        for key in ("gcp_service_account", "GCP_SERVICE_ACCOUNT", "service_account",
-                    "google_service_account", "google_cloud_service_account", "gcp"):
+        for key in (
+            "gcp_service_account",
+            "GCP_SERVICE_ACCOUNT",
+            "service_account",
+            "google_service_account",
+            "google_cloud_service_account",
+            "gcp",
+        ):
             if key in st.secrets:
                 info = st.secrets[key]
                 if isinstance(info, str):
                     info = json.loads(info)
                 return _normalize_service_account(dict(info))
-        # Flat service account TOML fields are supported too.
         if "private_key" in st.secrets and "client_email" in st.secrets:
             return _normalize_service_account(dict(st.secrets))
     except Exception as exc:
-        _update_cloud_status(False,
-            f"Cannot parse GCP service account section: {type(exc).__name__}")
+        _update_cloud_status(
+            False,
+            f"Cannot parse GCP service account section: {type(exc).__name__}: {exc}",
+            service="storage",
+        )
         return None
 
-    # Optional local-dev fallback; never commit the JSON file to a public repo.
     local_key_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "service_account.json")
     if os.path.isfile(local_key_path):
         try:
             with open(local_key_path, encoding="utf-8") as keyfile:
                 return _normalize_service_account(json.load(keyfile))
         except Exception as exc:
-            _update_cloud_status(False,
-                f"Cannot read local service account file: {type(exc).__name__}")
+            _update_cloud_status(
+                False,
+                f"Cannot read local service account file: {type(exc).__name__}: {exc}",
+                service="storage",
+            )
     return None
 
 
-def _normalize_service_account(info: dict) -> dict:
-    result = dict(info)
-    key = result.get("private_key")
-    if isinstance(key, str):
-        result["private_key"] = key.replace("\\n", "\n")
-    return result
-
-
 def get_gcp_clients() -> Tuple[Optional[Any], Optional[Any]]:
-    """Create the Google Cloud Storage client; Firestore is not required."""
     gcs, _ = get_cloud_runtime_clients()
     if gcs is not None:
         return gcs, None
@@ -1807,7 +1668,7 @@ def get_gcp_clients() -> Tuple[Optional[Any], Optional[Any]]:
     try:
         info = _get_gcp_service_account_info()
         if not info:
-            raise RuntimeError("No service account found in Streamlit secrets")
+            raise RuntimeError("No [gcp_service_account] found in Streamlit secrets")
         if not GOOGLE_AUTH_AVAILABLE:
             raise RuntimeError("google-auth is not installed")
         required = ("project_id", "client_email", "private_key", "token_uri")
@@ -1820,27 +1681,26 @@ def get_gcp_clients() -> Tuple[Optional[Any], Optional[Any]]:
         with CLOUD_CLIENTS_LOCK:
             CLOUD_CLIENTS["storage"] = client
             CLOUD_CLIENTS["firestore"] = None
-        _update_cloud_status(True, f"Cloud Storage client initialized for project {project}",
-                             service="storage")
+        _update_cloud_status(
+            True,
+            f"Cloud Storage client initialized for project {project}",
+            service="storage",
+        )
         return client, None
     except Exception as exc:
-        _update_cloud_status(False,
+        _update_cloud_status(
+            False,
             f"Google Cloud Storage initialization: {type(exc).__name__}: {exc}",
-            service="storage")
+            service="storage",
+        )
         return None, None
 
 
 def get_cloud_bucket_name() -> str:
-    """Called by worker; bucket name resolved from secrets on script thread."""
     return str(CONFIG["GCP_BUCKET"]).strip()
 
 
 def configure_cloud_from_secrets() -> None:
-    """Load cloud settings only on Streamlit's script thread.
-
-    Bucket may be at TOML root or alongside credentials in [gcp_service_account],
-    so users can append a complete table after their existing [auth.google].
-    """
     bucket = _get_secret("GCP_BUCKET") or _get_secret("GCS_BUCKET")
     if not bucket:
         try:
@@ -1854,6 +1714,7 @@ def configure_cloud_from_secrets() -> None:
             pass
     if bucket:
         CONFIG["GCP_BUCKET"] = str(bucket).strip()
+
 
 STUN_ONLY_ICE_SERVERS = [{"urls": ["stun:stun.l.google.com:19302"]}]
 ICE_SERVER_DIAGNOSTICS: Dict[str, str] = {"tier": "unknown", "detail": ""}
@@ -1979,11 +1840,6 @@ def _describe_ice_servers(ice_servers: list) -> str:
 
 
 def render_browser_camera_widget() -> None:
-    """Mounts the WebRTC connector. Its <video> is the live, annotated display.
-
-    SENDRECV: the browser sends its camera, the server-side processor draws the
-    detections on each frame and sends the annotated video straight back.
-    """
     if not WEBRTC_AVAILABLE:
         st.error(
             "Browser camera mode requires the `streamlit-webrtc` and `av` packages, "
@@ -1996,8 +1852,6 @@ def render_browser_camera_widget() -> None:
     ice_servers = get_ice_servers()
     holder = st.session_state.setdefault("_cam_holder", {})
 
-    # Create the detector here, on the script thread, and hand it to the
-    # processor (the factory itself runs in a WebRTC worker thread).
     detector = st.session_state.get("yolo_detector")
     if detector is None:
         detector = YOLOFireSmokeDetector()
@@ -2053,7 +1907,7 @@ def render_browser_camera_widget() -> None:
 
 
 # =============================================================================
-# LOCAL CAMERA HANDLING & 3x3 MATRIX (localhost behaviour of the working project)
+# LOCAL CAMERA HANDLING & 3x3 MATRIX
 # =============================================================================
 @st.cache_resource(show_spinner=False)
 def _get_camera_read_executor(n_workers: int) -> ThreadPoolExecutor:
@@ -2072,9 +1926,8 @@ def get_camera_caps() -> Dict[int, cv2.VideoCapture]:
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             return idx, cap
-        else:
-            cap.release()
-            return idx, None
+        cap.release()
+        return idx, None
 
     with ThreadPoolExecutor(max_workers=len(CONFIG["CAMERA_SOURCES"])) as executor:
         results = executor.map(_init_cam, enumerate(CONFIG["CAMERA_SOURCES"]))
@@ -2124,12 +1977,11 @@ def get_cached_blank_tile(width: int, height: int, label: str) -> np.ndarray:
 def construct_3x3_grid(active_frames: Dict[int, np.ndarray], tile_w: int = 320, tile_h: int = 240) -> np.ndarray:
     tiles = []
     for idx in range(9):
-        cam_key = f"CAM_{idx+1:02d}"
+        cam_key = f"CAM_{idx + 1:02d}"
         if idx in active_frames and active_frames[idx] is not None:
             tile = cv2.resize(active_frames[idx], (tile_w, tile_h))
-            if idx != 0:  # primary tile's camera title is drawn with the live HUD
-                cv2.putText(tile, f"{cam_key} [LIVE]", (10, 20),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+            if idx != 0:
+                cv2.putText(tile, f"{cam_key} [LIVE]", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
             cv2.rectangle(tile, (0, 0), (tile_w - 1, tile_h - 1), (0, 255, 0), 1)
         else:
             tile = get_cached_blank_tile(tile_w, tile_h, f"{cam_key}: NO CAMERA DETECTED")
@@ -2178,10 +2030,7 @@ class VideoCaptureManager:
 
     @staticmethod
     def placeholder_frame(message: str, subtext: str = "") -> np.ndarray:
-        frame = np.zeros(
-            (CONFIG["FRAME_HEIGHT"], CONFIG["FRAME_WIDTH"], 3),
-            dtype=np.uint8
-        )
+        frame = np.zeros((CONFIG["FRAME_HEIGHT"], CONFIG["FRAME_WIDTH"], 3), dtype=np.uint8)
         frame[:] = (22, 28, 55)
 
         cv2.putText(frame, message, (55, 140), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 170), 2)
@@ -2264,15 +2113,14 @@ def load_yolo_model():
         return None
 
     try:
-        # Torch otherwise tends to use every available CPU thread for YOLO,
-        # starving browser WebRTC frame processing on small hosted instances.
         try:
             import torch
+
             torch.set_num_threads(int(CONFIG["YOLO_CPU_THREADS"]))
             try:
                 torch.set_num_interop_threads(1)
             except RuntimeError:
-                pass  # Inter-op threads can be configured only once.
+                pass
         except Exception as thread_exc:
             LOG.debug("Optional torch CPU thread limit unavailable: %s", thread_exc)
         model = YOLO(model_path)
@@ -2318,8 +2166,14 @@ class YOLOFireSmokeDetector:
             return empty
 
         try:
-            # Ultralytics shares predictor state; protect the cached model across sessions.
-            with YOLO_INFERENCE_LOCK:
+            try:
+                import torch
+
+                ctx = torch.inference_mode()
+            except Exception:
+                ctx = nullcontext()
+
+            with YOLO_INFERENCE_LOCK, ctx:
                 results = self.model(
                     frame,
                     imgsz=ResourceGovernor.yolo_image_size(),
@@ -2345,7 +2199,6 @@ class YOLOFireSmokeDetector:
                     else:
                         class_name = str(names[cls_id]).lower()
 
-                    # Model labels outside fire/smoke must not create hazards.
                     if "fire" in class_name:
                         threshold = CONFIG["YOLO_FIRE_CONFIDENCE"]
                     elif "smoke" in class_name:
@@ -2355,21 +2208,18 @@ class YOLOFireSmokeDetector:
                     if confidence < threshold:
                         continue
                     xyxy = box.xyxy[0].tolist()
-                    detections.append({
-                        "class": class_name,
-                        "confidence": confidence,
-                        "box": [int(v) for v in xyxy],
-                    })
+                    detections.append(
+                        {
+                            "class": class_name,
+                            "confidence": confidence,
+                            "box": [int(v) for v in xyxy],
+                        }
+                    )
 
-            # Boxes are drawn only by the video renderer, not during inference.
-            # This saves an OpenCV copy/draw per inference.
             return {
                 "detected": bool(detections),
                 "detections": detections,
-                "highest_confidence": (
-                    max(d["confidence"] for d in detections)
-                    if detections else 0.0
-                ),
+                "highest_confidence": max(d["confidence"] for d in detections) if detections else 0.0,
                 "classes": sorted(set(d["class"] for d in detections)),
                 "annotated_frame": frame,
             }
@@ -2415,15 +2265,21 @@ class YOLOFireSmokeDetector:
 
     @staticmethod
     def draw_boxes_in_place(annotated: np.ndarray, yolo_result: Dict[str, Any]) -> np.ndarray:
-        """Fast renderer for writable frames that are not shared with the YOLO worker."""
         if not yolo_result or not yolo_result.get("detections"):
             return annotated
         for det in yolo_result["detections"]:
             x1, y1, x2, y2 = det["box"]
             label = f"{det['class']} {det['confidence']:.0%}"
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 2)
-            cv2.putText(annotated, label, (x1, max(y1 - 8, 12)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+            cv2.putText(
+                annotated,
+                label,
+                (x1, max(y1 - 8, 12)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 0, 255),
+                2,
+            )
         return annotated
 
     @staticmethod
@@ -2475,7 +2331,7 @@ class VisualFireSmokeDetector:
         upper_skin = np.array([255, 173, 127], dtype=np.uint8)
         skin_mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
 
-        red_or_orange_hue = ((h <= 18) | (h >= 172))
+        red_or_orange_hue = (h <= 18) | (h >= 172)
         bright_saturated = (s >= 160) & (v >= 200)
         rgb_dominance = (r > 190) & (r > g * 1.25) & (r > b * 1.85) & (g > 60)
         non_skin = skin_mask == 0
@@ -2487,20 +2343,14 @@ class VisualFireSmokeDetector:
         fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_OPEN, kernel)
         fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_DILATE, kernel)
 
-        # Diffuse smoke is frequently brighter and less neutral than solid gray.
-        # Looser color limits are balanced by consecutive detections AND plume
-        # motion, to avoid treating a stationary wall as smoke.
         low_saturation = s < 55
         mid_brightness = (v > 85) & (v < 232)
-        gray_dominance = (
-            (np.abs(r.astype(np.int16) - g.astype(np.int16)) < 28)
-            & (np.abs(g.astype(np.int16) - b.astype(np.int16)) < 28)
+        gray_dominance = (np.abs(r.astype(np.int16) - g.astype(np.int16)) < 28) & (
+            np.abs(g.astype(np.int16) - b.astype(np.int16)) < 28
         )
 
         smoke_pixels = low_saturation & mid_brightness & gray_dominance
         smoke_mask = smoke_pixels.astype(np.uint8) * 255
-        # A stationary gray wall also passes the color mask. Prefer moving gray
-        # plumes in live mode rather than making a hazardous wall-only alert.
         smoke_motion_ratio = 0.0
         if previous_frame is not None and previous_frame.shape == frame.shape:
             diff = cv2.absdiff(
@@ -2514,10 +2364,7 @@ class VisualFireSmokeDetector:
         fire_ratio = float(cv2.countNonZero(fire_mask)) / total_pixels
         smoke_ratio = float(cv2.countNonZero(smoke_mask)) / total_pixels
 
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-            fire_mask,
-            connectivity=8,
-        )
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(fire_mask, connectivity=8)
 
         largest_fire_area = 0
         if num_labels > 1:
@@ -2608,9 +2455,6 @@ class VLMInference:
         if st.session_state.get("vlm_in_progress", False):
             return
 
-        # "localhost" Ollama only exists on your own machine. On a hosted
-        # deployment set OLLAMA_HOST (env var or secret) to a reachable server;
-        # without it the VLM step is skipped and detection continues with YOLO.
         host = _get_secret("OLLAMA_HOST")
         if is_cloud_environment() and not host:
             return
@@ -2620,7 +2464,7 @@ class VLMInference:
         thread = threading.Thread(
             target=VLMInference._async_worker,
             args=(frame.copy(), token_budget, host),
-            daemon=True
+            daemon=True,
         )
         thread.start()
 
@@ -2722,27 +2566,42 @@ class YARAVerifier:
 # =============================================================================
 # GOOGLE CLOUD FORENSIC BACKUP & LOCAL BUFFER
 # =============================================================================
-def _queue_image_for_later_upload(frame: np.ndarray, alert: Dict[str, Any]) -> bool:
-    """Persist JPEG and JSON before handing control to a daemon thread."""
+def _save_local_archive_and_queue(frame: np.ndarray, alert: Dict[str, Any]) -> Tuple[bool, str, str]:
     pending_dir = CONFIG["PENDING_UPLOADS_DIR"]
+    archive_dir = CONFIG["LOCAL_ARCHIVE_DIR"]
     try:
         os.makedirs(pending_dir, exist_ok=True)
+        os.makedirs(archive_dir, exist_ok=True)
         event_uuid = str(alert["event_id"])
-        ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if not ok:
             raise ValueError("OpenCV JPEG encoding failed")
+
+        jpg_bytes = buffer.tobytes()
+        json_text = json.dumps(alert, ensure_ascii=False, default=str, indent=2)
+
+        archive_img = os.path.join(archive_dir, f"{event_uuid}.jpg")
+        archive_json = os.path.join(archive_dir, f"{event_uuid}.json")
+        with open(archive_img + ".tmp", "wb") as f:
+            f.write(jpg_bytes)
+        os.replace(archive_img + ".tmp", archive_img)
+        with open(archive_json + ".tmp", "w", encoding="utf-8") as f:
+            f.write(json_text)
+        os.replace(archive_json + ".tmp", archive_json)
+
         image_path = os.path.join(pending_dir, f"{event_uuid}.jpg")
         meta_path = os.path.join(pending_dir, f"{event_uuid}.json")
         with open(image_path + ".tmp", "wb") as f:
-            f.write(buffer.tobytes())
+            f.write(jpg_bytes)
         os.replace(image_path + ".tmp", image_path)
         with open(meta_path + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(alert, f, default=str)
+            f.write(json_text)
         os.replace(meta_path + ".tmp", meta_path)
-        return True
+
+        return True, archive_img, archive_json
     except Exception as exc:
-        _update_cloud_status(False, f"Local backup queue: {type(exc).__name__}: {exc}")
-        return False
+        _update_cloud_status(False, f"Local backup write: {type(exc).__name__}: {exc}")
+        return False, "", ""
 
 
 def flush_pending_cloud_uploads(client=None) -> None:
@@ -2756,14 +2615,14 @@ def flush_pending_cloud_uploads(client=None) -> None:
     if client is None:
         _update_cloud_status(False, "Cloud Storage client not initialized", service="storage")
         return
-    bucket = client.bucket(get_cloud_bucket_name())
+    bucket_name = get_cloud_bucket_name()
+    bucket = client.bucket(bucket_name)
     for filename in sorted(os.listdir(pending_dir)):
         if not filename.endswith(".jpg"):
             continue
         event_uuid = filename[:-4]
         image_path = os.path.join(pending_dir, filename)
         meta_path = os.path.join(pending_dir, event_uuid + ".json")
-        # We only upload complete pairs to avoid a partially-written metadata file.
         if not os.path.isfile(meta_path):
             continue
         try:
@@ -2771,46 +2630,62 @@ def flush_pending_cloud_uploads(client=None) -> None:
                 image_bytes = f.read()
             with open(meta_path, "rb") as f:
                 meta_bytes = f.read()
-            # Stable object keys + retry-safe overwrites.
             bucket.blob(f"cybervision_alerts/{event_uuid}.jpg").upload_from_string(
-                image_bytes, content_type="image/jpeg", timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"])
+                image_bytes,
+                content_type="image/jpeg",
+                timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"],
+            )
             bucket.blob(f"cybervision_alerts/{event_uuid}.json").upload_from_string(
-                meta_bytes, content_type="application/json", timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"])
+                meta_bytes,
+                content_type="application/json",
+                timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"],
+            )
+            init_db()
             with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
-                conn.execute("UPDATE hazard_history SET storage_synced=1 WHERE event_uuid=?",
-                             (event_uuid,))
+                conn.execute("PRAGMA busy_timeout=15000")
+                conn.execute("UPDATE hazard_history SET storage_synced=1 WHERE event_uuid=?", (event_uuid,))
+                conn.execute("DELETE FROM pending_events WHERE event_uuid=?", (event_uuid,))
             os.remove(image_path)
             os.remove(meta_path)
-            _update_cloud_status(True, "Storage image and metadata uploaded", service="storage")
+            _update_cloud_status(True, f"Uploaded image & JSON to '{bucket_name}'", service="storage")
         except Exception as exc:
-            _update_cloud_status(False, f"Cloud Storage: {type(exc).__name__}: {exc}", service="storage")
-            # Keep both files for the next retry.
+            _update_cloud_status(
+                False,
+                f"Cloud Storage ({bucket_name}): {type(exc).__name__}: {exc}",
+                service="storage",
+            )
             break
 
 
-def upload_to_google_cloud_async(frame: np.ndarray, alert: Dict[str, Any],
-                                 cloud_sync_enabled: bool) -> bool:
-    """Queue to SQLite and JPEG/JSON locally before any cloud request.
-
-    Return False if a required local write fails, so detection can retry later.
-    """
+def upload_to_google_cloud_async(frame: np.ndarray, alert: Dict[str, Any], cloud_sync_enabled: bool) -> bool:
     event_uuid = uuid.uuid4().hex
     event = {**alert, "event_id": event_uuid, "camera_id": "CAM_01"}
+
+    ok, archive_img, archive_json = _save_local_archive_and_queue(frame, event)
+    if not ok:
+        return False
+
     try:
-        save_event_locally(time.time(), event.get("severity", "UNKNOWN"),
-                           event.get("description", ""), event_uuid=event_uuid,
-                           cloud_enabled=True)
+        save_event_locally(
+            time.time(),
+            event.get("severity", "UNKNOWN"),
+            event.get("description", ""),
+            event_uuid=event_uuid,
+            cloud_enabled=True,
+            local_image_path=archive_img,
+            local_json_path=archive_json,
+        )
     except Exception as exc:
         _update_cloud_status(False, f"SQLite event queue: {type(exc).__name__}: {exc}")
         return False
-    # Write to disk even when credentials are missing or the network is offline.
-    if not _queue_image_for_later_upload(frame, event):
-        return False
+
     gcs, _ = get_cloud_runtime_clients()
+    if gcs is None:
+        gcs, _ = get_gcp_clients()
     if gcs is not None:
-        threading.Thread(target=sync_cloud_once, daemon=True,
-                         name="cybervision-upload").start()
+        threading.Thread(target=sync_cloud_once, daemon=True, name="cybervision-upload").start()
     return True
+
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -2823,20 +2698,18 @@ def determine_hazard_title(latest: Dict[str, Any]) -> str:
         return "Fire Detected"
     if hazard_type == "SMOKE":
         return "Smoke Detected"
-    # Fallback for existing records.
     candidates = str(latest.get("yolo_classes", "")).lower()
     keyword = str(latest.get("matched_keyword", "")).lower()
     return "Fire Detected" if ("fire" in candidates or "fire" in keyword) else "Smoke Detected"
 
 
-def resolve_hazard(yolo_result: Dict[str, Any], verdict: Dict[str, Any],
-                   smoke_streak: int = 0, fire_streak: int = 0,
-                   snapshot: bool = False) -> Tuple[str, str, float, str]:
-    """Return (severity, type, confidence, source).
-
-    YOLO is primary. Visual HSV heuristics are a fallback requiring 2 samples
-    for live scenes, to reduce alerts from stationary gray backgrounds.
-    """
+def resolve_hazard(
+    yolo_result: Dict[str, Any],
+    verdict: Dict[str, Any],
+    smoke_streak: int = 0,
+    fire_streak: int = 0,
+    snapshot: bool = False,
+) -> Tuple[str, str, float, str]:
     detections = yolo_result.get("detections", [])
     yolo_items = []
     for det in detections:
@@ -2859,11 +2732,19 @@ def resolve_hazard(yolo_result: Dict[str, Any], verdict: Dict[str, Any],
         is_smoke = "smoke" in visual_type
         confirmed = snapshot or (fire_streak >= 2 if is_fire else smoke_streak >= 2)
         if is_smoke and not snapshot:
-            # Avoid treating unmoving gray scenery as smoke in a live video.
-            confirmed = confirmed and float(verdict.get("smoke_motion_ratio", 0.0)) >= CONFIG["VISUAL_SMOKE_MOTION_MIN_RATIO"]
+            confirmed = (
+                confirmed
+                and float(verdict.get("smoke_motion_ratio", 0.0)) >= CONFIG["VISUAL_SMOKE_MOTION_MIN_RATIO"]
+            )
         if confirmed and (is_fire or is_smoke):
-            return visual_sev, "FIRE" if is_fire else "SMOKE", float(verdict.get("confidence", 0.0)), "OPENCV_VISUAL_FALLBACK"
+            return (
+                visual_sev,
+                "FIRE" if is_fire else "SMOKE",
+                float(verdict.get("confidence", 0.0)),
+                "OPENCV_VISUAL_FALLBACK",
+            )
     return "NORMAL", "", 0.0, "SYSTEM"
+
 
 # =============================================================================
 # DETECTION PIPELINE
@@ -2873,13 +2754,6 @@ def run_detection_pipeline(
     sync: bool = False,
     yolo_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run the full detection pipeline on one frame.
-
-    yolo_override: YOLO result already computed elsewhere (the browser-camera
-        video processor); the pipeline then skips its own YOLO call.
-    sync=True: snapshot photo, run YOLO right now.
-    otherwise: YOLO runs in a background thread and is picked up on a later tick.
-    """
     if frame is None or frame.size == 0:
         default_alert = {
             "timestamp": datetime.now().strftime("%H:%M:%S"),
@@ -2914,7 +2788,6 @@ def run_detection_pipeline(
 
     VLMInference.drain_worker_queue()
 
-    # 1. Primary Object Detection (YOLO)
     yolo_detector = st.session_state.get("yolo_detector")
     if yolo_detector is None:
         yolo_detector = YOLOFireSmokeDetector()
@@ -2937,28 +2810,25 @@ def run_detection_pipeline(
     else:
         run_yolo_now = (
             st.session_state.get("yolo_detection") is None
-            or frame_number % max(1, CONFIG["YOLO_EVERY_N_FRAMES"] *
-                                    (1, 2, 3)[ResourceGovernor.level()]) == 0
+            or frame_number % max(1, CONFIG["YOLO_EVERY_N_FRAMES"] * (1, 2, 3)[ResourceGovernor.level()]) == 0
         )
 
         if run_yolo_now:
             yolo_detector.trigger_async_detect(frame)
 
         yolo_result = st.session_state.get("yolo_detection") or {
-            "detected": False, "detections": [], "highest_confidence": 0.0,
-            "classes": [], "annotated_frame": frame,
+            "detected": False,
+            "detections": [],
+            "highest_confidence": 0.0,
+            "classes": [],
+            "annotated_frame": frame,
         }
 
-
-    # Browser samples arrive on allowed, time-gated pipeline ticks only.
-    # Keep visual smoke fallback on every allowed tick so pressure does not
-    # disable fire/smoke detection. Local mode still uses its frame counter.
     run_visual_now = (
         sync
         or yolo_override is not None
         or st.session_state.get("last_visual_result") is None
-        or frame_number % max(1, CONFIG["VISUAL_DETECT_EVERY_N_FRAMES"] *
-                               (1 + ResourceGovernor.level())) == 0
+        or frame_number % max(1, CONFIG["VISUAL_DETECT_EVERY_N_FRAMES"] * (1 + ResourceGovernor.level())) == 0
     )
     if run_visual_now:
         visual_result = VisualFireSmokeDetector.detect(
@@ -2979,8 +2849,8 @@ def run_detection_pipeline(
         )
     candidate_hazard = bool(yolo_result.get("detected")) or visual_result.get("visual_severity") != "NORMAL"
     analyze_this_frame = candidate_hazard and (
-        sync or frame_number % max(1, CONFIG["ANALYZE_EVERY_N_FRAMES"] *
-                                    (1, 2, 3)[ResourceGovernor.level()]) == 0
+        sync
+        or frame_number % max(1, CONFIG["ANALYZE_EVERY_N_FRAMES"] * (1, 2, 3)[ResourceGovernor.level()]) == 0
     )
 
     if analyze_this_frame:
@@ -2992,12 +2862,13 @@ def run_detection_pipeline(
 
     verdict = YARAVerifier.verify(vlm_text if candidate_hazard else "", visual_result)
     severity, hazard_type, confidence, hazard_source = resolve_hazard(
-        yolo_result, verdict,
+        yolo_result,
+        verdict,
         st.session_state.get("visual_smoke_streak", 0),
         st.session_state.get("visual_fire_streak", 0),
         snapshot=sync,
     )
-    st.session_state.yolo_severity = severity  # existing dashboard metric name
+    st.session_state.yolo_severity = severity
 
     latency = time.time() - start_time
     st.session_state.latency_history.append(latency)
@@ -3009,9 +2880,11 @@ def run_detection_pipeline(
 
     is_hazard = severity != "NORMAL"
     if is_hazard and hazard_source == "OPENCV_VISUAL_FALLBACK":
-        public_description = (f"Visual analysis suggests {hazard_type.lower()} "
-                              f"({visual_result.get('visual_keyword', 'visual')}). "
-                              f"YOLO: no matching object. VLM: {vlm_text}")
+        public_description = (
+            f"Visual analysis suggests {hazard_type.lower()} "
+            f"({visual_result.get('visual_keyword', 'visual')}). "
+            f"YOLO: no matching object. VLM: {vlm_text}"
+        )
 
     alert = {
         "timestamp": datetime.now().strftime("%H:%M:%S"),
@@ -3045,14 +2918,15 @@ def run_detection_pipeline(
 
     play_critical_alarm(severity == "CRITICAL")
 
-    # Throttle uploads: otherwise every tick writes a SQLite row + Firestore doc.
     if is_hazard:
         now = time.time()
-        # New hazard type is a new event even within the upload cool-down.
-        if (now - st.session_state.get("last_cloud_upload_ts", 0.0) >= CONFIG["CLOUD_UPLOAD_MIN_INTERVAL_SEC"]
-                or hazard_type != st.session_state.get("last_cloud_hazard_type", "")):
+        if (
+            now - st.session_state.get("last_cloud_upload_ts", 0.0) >= CONFIG["CLOUD_UPLOAD_MIN_INTERVAL_SEC"]
+            or hazard_type != st.session_state.get("last_cloud_hazard_type", "")
+        ):
+            annotated_backup = YOLOFireSmokeDetector.draw_boxes_on_frame(frame, yolo_result)
             if upload_to_google_cloud_async(
-                frame, dict(alert), bool(st.session_state.cloud_sync_enabled)
+                annotated_backup, dict(alert), bool(st.session_state.cloud_sync_enabled)
             ):
                 st.session_state.last_cloud_upload_ts = now
                 st.session_state.last_cloud_hazard_type = hazard_type
@@ -3154,11 +3028,11 @@ def render_sidebar_nav() -> None:
         if pending_events or pending_images:
             sync_label = f"Cloud pending ({pending_events} events, {pending_images} images)"
             sync_color = "#ffd60a"
-        elif cloud_status.get("storage_success") and cloud_status.get("firestore_success"):
+        elif cloud_status.get("storage_success"):
             sync_label = "Data synced to cloud"
             sync_color = "#30d158"
-        elif cloud_status.get("last_error"):
-            sync_label = "Cloud unavailable — check server logs"
+        elif cloud_status.get("storage_error") or cloud_status.get("last_error"):
+            sync_label = "Cloud unavailable — check Data Logs"
             sync_color = "#ff9500"
         else:
             sync_label = "Cloud ready for events"
@@ -3228,12 +3102,6 @@ def _metric_delta_icon(value: float) -> str:
 def render_dashboard_settings_panel() -> None:
     with st.container():
         st.markdown("<div class='stats-panel-title'>Server Setup</div>", unsafe_allow_html=True)
-
-        # Hidden controls intentionally removed from the UI per design request:
-        # - Browser camera mode
-        # - Cloud/local backup toggle
-        # - Inference throttle caption
-        # Keep the underlying behavior enabled with sensible defaults.
         st.session_state.browser_cam_mode = BROWSER_MODE_LIVE
 
         st.session_state.sound_enabled = st.toggle(
@@ -3241,14 +3109,11 @@ def render_dashboard_settings_panel() -> None:
             value=st.session_state.sound_enabled,
         )
 
-        # Cloud backup is automatic and configured in Streamlit secrets. Keep
-        # diagnostics in server logs, not the Server Setup UI.
-
         timeout_option = st.selectbox(
             "Inference timeout target",
             ["1.0s", "2.0s", "3.0s", "5.0s"],
             index=1,
-            key="inference_timeout_select"
+            key="inference_timeout_select",
         )
         CONFIG["INFERENCE_TIMEOUT"] = float(timeout_option.replace("s", ""))
 
@@ -3260,7 +3125,6 @@ def _render_resource_metrics_body() -> None:
     st.markdown("<div class='stats-panel-title'>Resources</div>", unsafe_allow_html=True)
 
     metrics = SystemMonitor.get_metrics()
-    # The resource monitor owns the governor. UI merely reads its values.
     cpu_class = _metric_status_class(metrics["cpu"])
     ram_class = _metric_status_class(metrics["ram"])
     cpu_delta = _metric_delta_icon(metrics["cpu"])
@@ -3280,10 +3144,6 @@ def _render_resource_metrics_body() -> None:
     else:
         st.metric("Avg Latency", "—")
 
-    # Adaptive throttling stays active in the ResourceGovernor, but its
-    # L0/L1/L2 status messages are intentionally hidden from the dashboard.
-    # Keep displaying the measured CPU/RAM values above.
-
     if st.session_state.last_error:
         st.info("Model/YARA backend notice: Active fallback running.")
 
@@ -3294,12 +3154,9 @@ def _render_resource_metrics_body() -> None:
 
 
 def render_resource_metrics_panel() -> None:
-    # Fragments refresh metrics without remounting WebRTC or the setup controls.
-    refresh = 2.0  # Refresh in STANDBY too; independent of WebRTC/camera.
-    st.fragment(_render_resource_metrics_body, run_every=refresh)()
+    st.fragment(_render_resource_metrics_body, run_every=2.0)()
 
 
-# DASHBOARD FUNCTIONS RESTORED AFTER SERVER SETUP REFACTOR
 def _browser_snapshot_mode() -> bool:
     return bool(
         st.session_state.get("use_webrtc")
@@ -3344,7 +3201,7 @@ def _render_live_stats_body() -> None:
 
     total = len(st.session_state.alert_history)
     hazards = sum(1 for item in st.session_state.alert_history if item["is_hazard"])
-    confidence = (latest.get("confidence", 0) * 100 if latest else 0)
+    confidence = latest.get("confidence", 0) * 100 if latest else 0
 
     with st.container():
         st.markdown("<div class='stats-panel-title'>Active Monitoring</div>", unsafe_allow_html=True)
@@ -3356,12 +3213,13 @@ def _render_live_stats_body() -> None:
         r1c2.metric("Confidence", f"{confidence:.0f}%")
 
         r2c1, r2c2 = st.columns(2)
-        frames = (st.session_state.get("frames_received", 0)
-                  if st.session_state.get("use_webrtc")
-                  else st.session_state.frames_processed)
+        frames = (
+            st.session_state.get("frames_received", 0)
+            if st.session_state.get("use_webrtc")
+            else st.session_state.frames_processed
+        )
         r2c1.metric("Frames", int(frames))
         r2c2.metric("Hazards", hazards, f"of {total}")
-
 
 
 def render_live_stats_panel() -> None:
@@ -3373,7 +3231,8 @@ def _render_video_status_bar_body() -> None:
     fps = st.session_state.get("fps", 0.0)
     avg_latency = (
         sum(st.session_state.latency_history) / len(st.session_state.latency_history)
-        if st.session_state.latency_history else 0.0
+        if st.session_state.latency_history
+        else 0.0
     )
 
     resolution = st.session_state.get("last_resolution") or ""
@@ -3397,7 +3256,6 @@ def _render_video_status_bar_body() -> None:
 
 
 def render_video_status_bar() -> None:
-    # Its own fragment, so it refreshes on its own while the camera runs.
     refresh = 1.0 if st.session_state.get("camera_running") else None
     st.fragment(_render_video_status_bar_body, run_every=refresh)()
 
@@ -3415,7 +3273,6 @@ def render_resource_trend_preview() -> None:
 # LIVE VIDEO
 # =============================================================================
 def _show_frame(slot, image, **kwargs) -> None:
-    """Draw an image into a slot; works on old and new Streamlit versions."""
     try:
         slot.image(image, width="stretch", **kwargs)
     except Exception:
@@ -3424,11 +3281,8 @@ def _show_frame(slot, image, **kwargs) -> None:
 
 def live_camera_fragment() -> None:
     if st.session_state.get("use_webrtc"):
-        # Browser camera: the WebRTC <video> shows the stream. This fragment
-        # draws NO images; it only feeds alerts, stats and uploads.
         st.fragment(_live_webrtc_body, run_every=CONFIG["WEBRTC_TICK_SEC"])()
     else:
-        # Local webcam: the exact flow of the working localhost project.
         st.fragment(_live_local_camera_body, run_every=0.18)()
 
 
@@ -3450,17 +3304,17 @@ def _connection_help_text() -> str:
             stage = f"frames arrived earlier ({frames} total) but stopped"
 
     return (
-        "Camera stream stalled: " + stage + ". "
-        f"Relay setup: {tier}{' - ' + detail if detail else ''}. "
-        "A TURN credential response does not guarantee that WebRTC media remains connected. "
-        "Press Reconnect Camera. If it persists, check Streamlit logs, network stability "
-        "and available CPU; then allow camera access again if prompted."
+        "Camera stream stalled: "
+        + stage
+        + ". "
+        + f"Relay setup: {tier}{' - ' + detail if detail else ''}. "
+        + "A TURN credential response does not guarantee that WebRTC media remains connected. "
+        + "Press Reconnect Camera. If it persists, check Streamlit logs, network stability "
+        + "and available CPU; then allow camera access again if prompted."
     )
 
 
 def _busy_flag_active() -> bool:
-    """True if another tick is genuinely still processing. A flag older than
-    BUSY_FLAG_TIMEOUT_SEC is treated as stale (e.g. an interrupted run)."""
     if not st.session_state.get("_frame_processing_busy"):
         return False
     since = st.session_state.get("_frame_processing_busy_since", 0.0)
@@ -3495,13 +3349,11 @@ def _live_webrtc_body() -> None:
                 last_age is not None and last_age >= CONFIG["WEBRTC_STALL_WARNING_SEC"]
             )
             if stalled or waited >= CONFIG["CAMERA_CONNECT_HINT_SEC"]:
-                # Bounded self-recovery: try one automatic reconnect per minute,
-                # at most twice in five minutes. Do not endlessly remount a
-                # failing camera and consume resources.
                 if stalled and last_age is not None and last_age >= CONFIG["WEBRTC_AUTO_RECONNECT_AFTER_SEC"]:
                     now = time.monotonic()
-                    history = [x for x in st.session_state.get("webrtc_auto_reconnect_history", [])
-                               if now - x < 300]
+                    history = [
+                        x for x in st.session_state.get("webrtc_auto_reconnect_history", []) if now - x < 300
+                    ]
                     if len(history) < 2 and (not history or now - history[-1] >= 60):
                         st.session_state.webrtc_auto_reconnect_history = history + [now]
                         st.session_state.webrtc_connection_id += 1
@@ -3527,7 +3379,6 @@ def _live_webrtc_body() -> None:
 
         status_slot.empty()
 
-        # Real throttling: skip expensive pipeline ticks under system pressure.
         tick = time.time()
         st.session_state.fps = fps
         if tick - st.session_state.get("last_pipeline_ts", 0) < ResourceGovernor.pipeline_interval():
@@ -3542,22 +3393,15 @@ def _live_webrtc_body() -> None:
         target_h = max(1, int(round(h * target_w / max(w, 1))))
         small = frame if (w == target_w and h == target_h) else cv2.resize(frame, (target_w, target_h))
 
-        # YOLO boxes in `yolo` are in full-frame coordinates; the pipeline only
-        # needs the detections/severity, not the pixels.
         run_detection_pipeline(small, yolo_override=yolo or dict(EMPTY_YOLO_RESULT))
         if processor is not None:
             processor.set_analysis_severity(st.session_state.get("yolo_severity", "NORMAL"))
-            # WebRTC YOLO worker is the inference producer; the Streamlit-side
-            # counter otherwise stays 0 even while detections occur.
             st.session_state.inference_count = int(processor.health().get("inference_count", 0))
     finally:
         st.session_state._frame_processing_busy = False
 
 
 def _live_local_camera_body() -> None:
-    # The slots are created INSIDE the fragment: a placeholder created outside
-    # and passed in raises StreamlitInvalidLayoutContextError on newer Streamlit
-    # when the fragment reruns on its own (run_every).
     frame_slot = st.empty()
     status_slot = st.empty()
 
@@ -3571,7 +3415,6 @@ def _live_local_camera_body() -> None:
     if not st.session_state.get("camera_running", False):
         return
 
-    # A fragment rerun that draws nothing makes the previous image disappear.
     if _busy_flag_active():
         _redraw_last_frame()
         return
@@ -3602,8 +3445,6 @@ def _live_local_camera_body() -> None:
         st.session_state.last_frame_time = current_time
         st.session_state.frames_processed += 1
 
-        # Camera refresh must not wait for expensive AI/visual analysis on
-        # every Streamlit fragment rerun; schedule the pipeline independently.
         last_pipeline = st.session_state.get("last_local_pipeline_ts", 0.0)
         pressure = ResourceGovernor.poll_runtime_pressure()
         analysis_interval = CONFIG["LOCAL_PIPELINE_INTERVAL_SEC"] * (1, 1.6, 3.0)[pressure]
@@ -3614,7 +3455,6 @@ def _live_local_camera_body() -> None:
             st.session_state.last_local_yolo_result = yolo_result
         else:
             yolo_result = st.session_state.get("last_local_yolo_result") or dict(EMPTY_YOLO_RESULT)
-            # Drain completed YOLO worker results without invoking analysis.
             YOLOFireSmokeDetector.drain_worker_queue()
             if st.session_state.get("yolo_detection") is not None:
                 yolo_result = st.session_state.yolo_detection
@@ -3624,10 +3464,14 @@ def _live_local_camera_body() -> None:
             active_frames[0] = YOLOFireSmokeDetector.draw_boxes_on_frame(primary_frame, yolo_result)
 
         display = construct_3x3_grid(active_frames)
-        # Write the HUD directly inside the primary 320×240 camera tile.
-        draw_browser_camera_hud(display[:240, :320], fps, bool(yolo_result.get("detected")),
-                                int(st.session_state.get("inference_count", 0)),
-                                st.session_state.get("yolo_severity", "NORMAL"), pressure)
+        draw_browser_camera_hud(
+            display[:240, :320],
+            fps,
+            bool(yolo_result.get("detected")),
+            int(st.session_state.get("inference_count", 0)),
+            st.session_state.get("yolo_severity", "NORMAL"),
+            pressure,
+        )
 
         display_rgb = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
         st.session_state.last_frame_rgb = display_rgb
@@ -3639,8 +3483,6 @@ def _live_local_camera_body() -> None:
 
 
 def render_snapshot_camera() -> None:
-    """Fallback camera: take a photo with the browser camera (st.camera_input)
-    and analyse it. Needs no WebRTC / TURN, so it works on any hosted app."""
     st.session_state.camera_running = False
     st.session_state.get("_cam_holder", {}).clear()
 
@@ -3693,10 +3535,16 @@ def render_video_feed() -> None:
         render_snapshot_camera()
         return
 
-    header_col, btn_col1, btn_col2 = st.columns([6, 1, 1])
+    _, btn_col1, btn_col2 = st.columns([6, 1, 1])
 
     with btn_col1:
-        if st.button("Start", icon=":material/play_arrow:", use_container_width=True, disabled=st.session_state.camera_running, key="start_cam_btn"):
+        if st.button(
+            "Start",
+            icon=":material/play_arrow:",
+            use_container_width=True,
+            disabled=st.session_state.camera_running,
+            key="start_cam_btn",
+        ):
             st.session_state.camera_running = True
             st.session_state.last_error = ""
             st.session_state.last_vlm_candidate_frame = None
@@ -3729,7 +3577,13 @@ def render_video_feed() -> None:
             st.rerun()
 
     with btn_col2:
-        if st.button("Stop", icon=":material/stop:", use_container_width=True, disabled=not st.session_state.camera_running, key="stop_cam_btn"):
+        if st.button(
+            "Stop",
+            icon=":material/stop:",
+            use_container_width=True,
+            disabled=not st.session_state.camera_running,
+            key="stop_cam_btn",
+        ):
             st.session_state.camera_running = False
             st.session_state.yolo_severity = "NORMAL"
             st.session_state.alarm_active = False
@@ -3761,8 +3615,6 @@ def render_video_feed() -> None:
         st.info("Camera is stopped. Detection paused.")
         return
 
-    # The WebRTC connector is only mounted while the camera is running, so
-    # pressing Stop also releases the visitor's webcam.
     if st.session_state.get("use_webrtc"):
         render_browser_camera_widget()
 
@@ -3770,78 +3622,77 @@ def render_video_feed() -> None:
 
 
 def cloud_write_self_test() -> Dict[str, str]:
-    """Write and clean up one probe per backend. Invoked only by signed-in user."""
-    gcs, db = get_gcp_clients()
+    gcs, _ = get_gcp_clients()
     results = {}
     probe_id = uuid.uuid4().hex
+    bucket_name = get_cloud_bucket_name()
     if gcs is None:
-        results["Cloud Storage"] = "No client. Check credentials and installed packages."
+        with CLOUD_STATUS_LOCK:
+            err = CLOUD_STATUS.get("storage_error") or CLOUD_STATUS.get("last_error") or "No client."
+        results["Cloud Storage"] = f"Initialization failed: {err}"
     else:
-        blob = gcs.bucket(get_cloud_bucket_name()).blob(f"cybervision_diagnostics/{probe_id}.txt")
+        blob = gcs.bucket(bucket_name).blob(f"cybervision_diagnostics/{probe_id}.txt")
         try:
-            blob.upload_from_string(b"CyberVision cloud write test", content_type="text/plain", timeout=8)
-            results["Cloud Storage"] = "Write succeeded"
+            blob.upload_from_string(
+                b"CyberVision cloud write test",
+                content_type="text/plain",
+                timeout=8,
+            )
+            results["Cloud Storage"] = f"Write succeeded to bucket '{bucket_name}'"
             try:
                 blob.delete(timeout=8)
             except Exception as exc:
                 results["Cloud Storage"] += f"; cleanup failed: {type(exc).__name__}: {str(exc)[:300]}"
         except Exception as exc:
-            results["Cloud Storage"] = f"Write failed: {type(exc).__name__}: {str(exc)[:500]}"
-    if db is None:
-        results["Firestore"] = "No client. Check credentials and installed packages."
-    else:
-        doc = db.collection("_cybervision_diagnostics").document(probe_id)
-        try:
-            doc.set({"test": True, "checked_at": time.time()}, timeout=8)
-            results["Firestore"] = "Write succeeded"
-            try:
-                doc.delete(timeout=8)
-            except Exception as exc:
-                results["Firestore"] += f"; cleanup failed: {type(exc).__name__}: {str(exc)[:300]}"
-        except Exception as exc:
-            results["Firestore"] = f"Write failed: {type(exc).__name__}: {str(exc)[:500]}"
+            results["Cloud Storage"] = f"Write failed on '{bucket_name}': {type(exc).__name__}: {str(exc)[:500]}"
     return results
 
 
 def render_cloud_diagnostics() -> None:
-    """Separate logging/diagnostics from camera display and throttling banners."""
-    with st.expander("Local SQLite & cloud sync diagnostics", expanded=False):
+    with st.expander("Cloud Storage & Local Backup Diagnostics", expanded=True):
         events, images = pending_cloud_counts()
         with CLOUD_STATUS_LOCK:
             status = dict(CLOUD_STATUS)
-        gcs, db = get_cloud_runtime_clients()
-        st.caption(f"Server SQLite database: {os.path.abspath(CONFIG['DB_FILE'])}")
-        st.caption("This SQLite file is stored on the application server. Streamlit Cloud may "
-                   "discard local files on restart or redeployment; Cloud Storage is the durable backup.")
-        st.write(f"Pending uploads: {events} event(s), {images} image(s)")
-        st.write(f"Storage client: {'initialized' if gcs else 'unavailable'}; "
-                 f"Firestore client: {'initialized' if db else 'unavailable'}")
-        st.write(f"Cloud Storage bucket: {get_cloud_bucket_name()}")
-        for service, key in (("Firestore", "firestore_error"), ("Cloud Storage", "storage_error")):
-            err = status.get(key)
-            if err:
-                st.write(f"{service} last error: {str(err)[:600]}")
-        if status.get("last_error") and not (status.get("firestore_error") or status.get("storage_error")):
-            st.write(f"Cloud last error: {str(status['last_error'])[:600]}")
-        if status.get("last_success"):
-            st.caption(f"Last successful operation: {str(status['last_success'])[:200]}")
-        if st.button("Test cloud write access", key="test_cloud_write_btn",
-                     help="Writes one temporary test item to each cloud backend, then deletes it"):
-            with st.spinner("Testing Cloud Storage and Firestore write permissions..."):
-                st.session_state["cloud_probe_result"] = cloud_write_self_test()
+        gcs, _ = get_cloud_runtime_clients()
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("GCS Client", "Connected" if gcs else "Unavailable")
+        c2.metric("Target Bucket", get_cloud_bucket_name())
+        c3.metric("Pending Queue", f"{events} events / {images} imgs")
+
+        st.caption(
+            f"Local SQLite DB: `{os.path.abspath(CONFIG['DB_FILE'])}` | "
+            f"Local Image Archive: `{os.path.abspath(CONFIG['LOCAL_ARCHIVE_DIR'])}`"
+        )
+
+        err = status.get("storage_error") or status.get("last_error")
+        if err:
+            st.error(f"Cloud Sync Error: {str(err)[:600]}")
+        if status.get("storage_success") or status.get("last_success"):
+            st.success(f"Last Cloud Sync: {status.get('storage_success') or status.get('last_success')}")
+
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button("Test Cloud Storage Connection", key="test_cloud_write_btn", use_container_width=True):
+                with st.spinner("Testing Google Cloud Storage write access..."):
+                    st.session_state["cloud_probe_result"] = cloud_write_self_test()
+        with b2:
+            if st.button("Sync Pending Queue Now", key="force_sync_now_btn", use_container_width=True):
+                with st.spinner("Uploading pending events and images to GCS..."):
+                    configure_cloud_from_secrets()
+                    get_gcp_clients()
+                    sync_cloud_once()
+                st.rerun()
+
         for service, result in st.session_state.get("cloud_probe_result", {}).items():
-            st.write(f"{service}: {result}")
-        try:
-            saved = read_local_hazard_history()
-            st.write(f"Saved local hazard records (showing up to 150): {len(saved)}")
-            if not saved.empty:
-                st.dataframe(saved, use_container_width=True, hide_index=True)
-        except Exception as exc:
-            st.write(f"Could not read local hazard history: {type(exc).__name__}: {exc}")
+            if "succeeded" in result:
+                st.success(f"{service}: {result}")
+            else:
+                st.error(f"{service}: {result}")
 
 
 # =============================================================================
-# DATA LOGS (includes Export Reports)
+# DATA LOGS (includes Export Reports & Local Backup Package)
 # =============================================================================
 def _build_forensic_display_df() -> Optional[pd.DataFrame]:
     if not st.session_state.alert_history:
@@ -3850,17 +3701,45 @@ def _build_forensic_display_df() -> Optional[pd.DataFrame]:
     df = pd.DataFrame(list(st.session_state.alert_history))
 
     display_cols = [
-        "timestamp", "severity", "matched_source", "matched_keyword",
-        "yara_severity", "visual_severity", "confidence", "latency",
-        "fire_ratio", "smoke_ratio", "success", "description",
-        "yolo_detected", "yolo_classes", "yolo_confidence",
+        "timestamp",
+        "severity",
+        "matched_source",
+        "matched_keyword",
+        "yara_severity",
+        "visual_severity",
+        "confidence",
+        "latency",
+        "fire_ratio",
+        "smoke_ratio",
+        "success",
+        "description",
+        "yolo_detected",
+        "yolo_classes",
+        "yolo_confidence",
     ]
 
     display_df = df[display_cols].copy()
     display_df["latency_ms"] = (display_df["latency"] * 1000).round(1)
-    display_df["confidence"] = ((display_df["confidence"] * 100).round(1).astype(str) + "%")
+    display_df["confidence"] = (display_df["confidence"] * 100).round(1).astype(str) + "%"
     display_df = display_df.drop(columns=["latency"])
     return display_df
+
+
+def _build_local_backup_zip() -> Optional[bytes]:
+    buf = io.BytesIO()
+    has_files = False
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        if os.path.isfile(CONFIG["DB_FILE"]):
+            zf.write(CONFIG["DB_FILE"], arcname="cybervision_buffer.db")
+            has_files = True
+        archive_dir = CONFIG["LOCAL_ARCHIVE_DIR"]
+        if os.path.isdir(archive_dir):
+            for fname in sorted(os.listdir(archive_dir)):
+                fpath = os.path.join(archive_dir, fname)
+                if os.path.isfile(fpath):
+                    zf.write(fpath, arcname=os.path.join("local_hazard_backups", fname))
+                    has_files = True
+    return buf.getvalue() if has_files else None
 
 
 def render_data_logs_page() -> None:
@@ -3869,7 +3748,10 @@ def render_data_logs_page() -> None:
     header_col, export_col, reset_col = st.columns([4, 1.6, 1.2])
     with header_col:
         st.markdown("### Data Logs")
-        st.markdown("<p class='muted'>Full forensic event history captured by the detection pipeline.</p>", unsafe_allow_html=True)
+        st.markdown(
+            "<p class='muted'>Full forensic event history, local SQLite backup, and Google Cloud Storage sync.</p>",
+            unsafe_allow_html=True,
+        )
 
     with export_col:
         st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
@@ -3896,8 +3778,13 @@ def render_data_logs_page() -> None:
 
     with reset_col:
         st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
-        if st.button("Reset logs", icon=":material/restart_alt:", use_container_width=True,
-                     key="reset_logs_btn", help="Clears in-memory session logs only; SQLite history and pending uploads are preserved"):
+        if st.button(
+            "Reset logs",
+            icon=":material/restart_alt:",
+            use_container_width=True,
+            key="reset_logs_btn",
+            help="Clears in-memory session logs only; SQLite history and pending uploads are preserved",
+        ):
             st.session_state.alert_history.clear()
             st.session_state.latency_history.clear()
             st.session_state.latest_detection = None
@@ -3905,9 +3792,31 @@ def render_data_logs_page() -> None:
             st.toast("Session logs reset; saved SQLite hazard records were preserved.")
             st.rerun()
 
+    render_cloud_diagnostics()
 
+    st.markdown("#### Saved Local Backup (SQLite & Captured Evidence)")
+    try:
+        saved_df = read_local_hazard_history()
+        if not saved_df.empty:
+            st.dataframe(saved_df, use_container_width=True, hide_index=True)
+            zip_bytes = _build_local_backup_zip()
+            if zip_bytes:
+                st.download_button(
+                    "Download Local Backup Package (.zip — SQLite DB + Images + JSON)",
+                    icon=":material/folder_zip:",
+                    data=zip_bytes,
+                    file_name=f"cybervision_local_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
+                    mime="application/zip",
+                    key="download_local_zip_btn",
+                )
+        else:
+            st.info("No hazard events saved in local SQLite yet.")
+    except Exception as exc:
+        st.error(f"Could not read local hazard history: {type(exc).__name__}: {exc}")
+
+    st.markdown("#### Current Session Stream Log")
     if display_df is None:
-        st.info("No events logged yet.")
+        st.info("No events logged in current session yet.")
         return
 
     st.caption(f"{len(display_df)} events ready to export.")
@@ -3928,7 +3837,9 @@ def render_charts() -> None:
 
     if st.session_state.alert_history:
         alert_df = pd.DataFrame(list(st.session_state.alert_history))
-        severity_counts = alert_df["severity"].value_counts().reindex(["NORMAL", "MEDIUM", "HIGH", "CRITICAL"]).fillna(0)
+        severity_counts = (
+            alert_df["severity"].value_counts().reindex(["NORMAL", "MEDIUM", "HIGH", "CRITICAL"]).fillna(0)
+        )
         with c2:
             st.markdown("#### Severity Distribution")
             st.bar_chart(severity_counts)
@@ -3938,37 +3849,33 @@ def render_charts() -> None:
 
 def render_analytics_page() -> None:
     st.markdown("### Analytics")
-    st.markdown("<p class='muted'>Resource usage trends and hazard severity distribution.</p>", unsafe_allow_html=True)
+    st.markdown(
+        "<p class='muted'>Resource usage trends and hazard severity distribution.</p>",
+        unsafe_allow_html=True,
+    )
     render_charts()
 
 
 def _render_critical_system_load_banner() -> None:
-    """Show only the short critical-load notice; leave the governor enabled."""
     if ResourceGovernor.level() != 2:
         return
 
-    # Use the same process-wide measurements used for adaptive throttling.
     with RESOURCE_LOAD_LOCK:
         cpu = float(RESOURCE_LOAD["cpu"])
         ram = float(RESOURCE_LOAD["ram"])
 
     st.error(
-        f"Critical System Load! CPU: {cpu:.2f}% | "
-        f"RAM: {ram:.2f}%. System throttling.",
+        f"Critical System Load! CPU: {cpu:.2f}% | RAM: {ram:.2f}%. System throttling.",
         icon=":material/error:",
     )
 
 
 def render_dashboard_page() -> None:
-    # Refresh the critical warning independently without restarting WebRTC.
-    # Do not show additional L1/L2 throttling notices in the resources panel.
     st.fragment(_render_critical_system_load_banner, run_every=2.0)()
     render_dashboard_header()
 
     video_col, stats_col = st.columns([2.6, 1], gap="medium")
 
-    # Diagnostic switch: open the app URL with ?safe=1 to skip the camera / WebRTC
-    # widget. If the dashboard loads in safe mode, the problem is in that widget.
     safe_mode = str(st.query_params.get("safe", "")) == "1"
 
     with video_col:
@@ -3994,7 +3901,6 @@ def render_dashboard_page() -> None:
 # =============================================================================
 def main() -> None:
     init_session_state()
-    # Cloud uploads must resume even if nobody has signed in to the dashboard.
     start_sync_thread()
 
     try:
@@ -4009,7 +3915,6 @@ def main() -> None:
     start_resource_monitor()
     inject_custom_css()
 
-    # Export Reports was merged into Data Logs; keep old session state valid.
     if st.session_state.active_page == "Export Reports":
         st.session_state.active_page = "Data Logs"
 
