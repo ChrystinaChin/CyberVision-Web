@@ -255,7 +255,59 @@ def is_wifi_connected(timeout: float = 1.5) -> bool:
 # =============================================================================
 # SQLITE OFFLINE-FIRST BUFFER & LOCAL BACKUP
 # =============================================================================
+def init_db() -> None:
+    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_uuid TEXT,
+                timestamp REAL,
+                severity TEXT,
+                description TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hazard_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_uuid TEXT UNIQUE,
+                timestamp REAL,
+                recorded_at TEXT,
+                severity TEXT,
+                description TEXT,
+                local_image_path TEXT,
+                local_json_path TEXT,
+                firestore_synced INTEGER DEFAULT 0,
+                storage_synced INTEGER DEFAULT 0
+            )
+            """
+        )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(pending_events)").fetchall()}
+        if "event_uuid" not in cols:
+            conn.execute("ALTER TABLE pending_events ADD COLUMN event_uuid TEXT")
 
+        hist_cols = {row[1] for row in conn.execute("PRAGMA table_info(hazard_history)").fetchall()}
+        for col_name, col_def in (
+            ("event_uuid", "TEXT"),
+            ("timestamp", "REAL"),
+            ("recorded_at", "TEXT"),
+            ("severity", "TEXT"),
+            ("description", "TEXT"),
+            ("local_image_path", "TEXT"),
+            ("local_json_path", "TEXT"),
+            ("firestore_synced", "INTEGER DEFAULT 0"),
+            ("storage_synced", "INTEGER DEFAULT 0"),
+        ):
+            if col_name not in hist_cols:
+                conn.execute(f"ALTER TABLE hazard_history ADD COLUMN {col_name} {col_def}")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_hazard_history_event_uuid ON hazard_history(event_uuid)"
+        )
+        
 def save_event_locally(
     timestamp: float,
     severity: str,
