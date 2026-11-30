@@ -3749,7 +3749,7 @@ def render_data_logs_page() -> None:
     with header_col:
         st.markdown("### Data Logs")
         st.markdown(
-            "<p class='muted'>Full forensic event history, local SQLite backup, and Google Cloud Storage sync.</p>",
+            "<p class='muted'>Your Data Management Center.</p>",
             unsafe_allow_html=True,
         )
 
