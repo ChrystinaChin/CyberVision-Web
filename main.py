@@ -71,6 +71,28 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# A Streamlit rerun re-executes this module, replacing ordinary Python globals.
+# The background uploader survives reruns, so client references, locks and status
+# must survive too. Never call Streamlit APIs from the upload worker itself.
+@st.cache_resource(show_spinner=False)
+def _shared_cloud_runtime() -> dict:
+    return {
+        "status_lock": threading.RLock(),
+        "status": {"last_success": "", "last_error": "", "last_attempt": "",
+                   "storage_success": "", "storage_error": "",
+                   "firestore_success": "", "firestore_error": ""},
+        "sync_lock": threading.Lock(),
+        "clients_lock": threading.RLock(),
+        "clients": {"storage": None, "firestore": None, "worker": None},
+    }
+
+_CLOUD_RUNTIME = _shared_cloud_runtime()
+CLOUD_STATUS_LOCK = _CLOUD_RUNTIME["status_lock"]
+CLOUD_STATUS = _CLOUD_RUNTIME["status"]
+CLOUD_SYNC_LOCK = _CLOUD_RUNTIME["sync_lock"]
+CLOUD_CLIENTS_LOCK = _CLOUD_RUNTIME["clients_lock"]
+CLOUD_CLIENTS = _CLOUD_RUNTIME["clients"]
+
 try:
     from ultralytics import YOLO
     YOLO_AVAILABLE = True
@@ -115,7 +137,7 @@ except Exception:
     gcp_service_account = None
     GOOGLE_AUTH_AVAILABLE = False
 
-GCP_AVAILABLE = bool(GCS_AVAILABLE or FIRESTORE_AVAILABLE)
+GCP_AVAILABLE = bool(GCS_AVAILABLE)
 
 try:
     import av
@@ -226,7 +248,7 @@ CONFIG: Dict[str, Any] = {
     "YARA_RULE_PATH": "hazard_rules.yar",
     # GCP Credentials & Bucket Configuration
     "GCP_BUCKET": "cybervision_history",
-    "GCP_PROJECT_ID": "c5c505d599a4735f61c6c6896dd3f47a2c28337b",
+    "GCP_PROJECT_ID": "",  # read project from service-account credentials or secrets; never guess
     "DB_FILE": os.path.join(_DATA_DIR, "cybervision_buffer.db"),
     "PENDING_UPLOADS_DIR": os.path.join(_DATA_DIR, "pending_gcp_uploads"),
     "YOLO_MODEL_PATH": os.path.join(
@@ -266,26 +288,56 @@ EMPTY_YOLO_RESULT: Dict[str, Any] = {
 # OFFLINE SQLITE BUFFER & GCP FIRESTORE SYNC THREAD
 # =============================================================================
 def init_db() -> None:
-    with sqlite3.connect(CONFIG["DB_FILE"], timeout=10) as conn:
+    """Create both the retry queue and durable local hazard history."""
+    os.makedirs(os.path.dirname(os.path.abspath(CONFIG["DB_FILE"])), exist_ok=True)
+    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+        conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("""CREATE TABLE IF NOT EXISTS pending_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp REAL, severity TEXT, description TEXT, camera_id TEXT,
             synced INTEGER DEFAULT 0, event_uuid TEXT
         )""")
         cols = {row[1] for row in conn.execute("PRAGMA table_info(pending_events)")}
-        if "event_uuid" not in cols:  # migrate localhost-created databases
+        if "event_uuid" not in cols:
             conn.execute("ALTER TABLE pending_events ADD COLUMN event_uuid TEXT")
+        conn.execute("""CREATE TABLE IF NOT EXISTS hazard_history (
+            event_uuid TEXT PRIMARY KEY,
+            timestamp REAL NOT NULL,
+            severity TEXT NOT NULL,
+            description TEXT,
+            camera_id TEXT,
+            firestore_synced INTEGER NOT NULL DEFAULT 0,
+            storage_synced INTEGER NOT NULL DEFAULT 0
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_hazard_history_timestamp ON hazard_history(timestamp)")
 
 
 def save_event_locally(timestamp: float, severity: str, description: str,
                        camera_id: str = "CAM_01", event_uuid: Optional[str] = None,
                        cloud_enabled: bool = True) -> None:
-    with sqlite3.connect(CONFIG["DB_FILE"], timeout=10) as conn:
+    """Atomically queue a hazard and keep a permanent event record on THIS server."""
+    event_uuid = event_uuid or uuid.uuid4().hex
+    init_db()
+    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+        conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("""INSERT INTO pending_events
             (timestamp, severity, description, camera_id, synced, event_uuid)
             VALUES (?, ?, ?, ?, ?, ?)""",
             (timestamp, severity, description, camera_id, 0 if cloud_enabled else 1,
-             event_uuid or uuid.uuid4().hex))
+             event_uuid))
+        conn.execute("""INSERT OR IGNORE INTO hazard_history
+            (event_uuid, timestamp, severity, description, camera_id)
+            VALUES (?, ?, ?, ?, ?)""",
+            (event_uuid, timestamp, severity, description, camera_id))
+
+
+def read_local_hazard_history(limit: int = 150) -> pd.DataFrame:
+    """Read events that remain visible after their cloud queue entries are removed."""
+    init_db()
+    with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+        return pd.read_sql_query("""SELECT datetime(timestamp, 'unixepoch', 'localtime') AS timestamp,
+            severity, description, camera_id, firestore_synced, storage_synced
+            FROM hazard_history ORDER BY timestamp DESC LIMIT ?""", conn, params=(limit,))
 
 
 _WIFI_CHECK_CACHE: Dict[str, Any] = {"checked_at": 0.0, "online": False}
@@ -330,62 +382,67 @@ def pending_cloud_counts() -> Tuple[int, int]:
 
 
 def sync_cloud_once() -> None:
-    """Flush queued hazards to any ready cloud backend, even after connectivity returns.
+    """Upload queued event JSON and image evidence to GCS; retain failures locally.
 
-    The local database and image files are *temporary pending buffers*. Never
-    delete them because a connection probe says 'online': delete only after an
-    acknowledged remote write. Each service is retried independently, with
-    idempotent event IDs so reconnects cannot duplicate records.
+    Firestore is deliberately not required. SQLite is the durable local event
+    history and retry queue; Cloud Storage is the remote backup destination.
+    A queue row is removed only after GCS acknowledges its JSON upload.
     """
     if not CLOUD_SYNC_LOCK.acquire(blocking=False):
         return
     try:
-        with sqlite3.connect(CONFIG["DB_FILE"], timeout=10) as conn:
-            # `synced=1` is a legacy state. Rows already confirmed remotely
-            # should not accumulate as misleading local pending logs.
-            conn.execute("DELETE FROM pending_events WHERE synced=1")
-            events = conn.execute("""SELECT id, timestamp, severity, description,
+        gcs_client, _ = get_cloud_runtime_clients()
+        if gcs_client is None:
+            _update_cloud_status(False,
+                "Cloud Storage client unavailable; local records retained for retry",
+                service="storage")
+            return
+
+        bucket = gcs_client.bucket(get_cloud_bucket_name())
+        with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+            conn.execute("PRAGMA busy_timeout=15000")
+            rows = conn.execute("""SELECT id, timestamp, severity, description,
                 camera_id, event_uuid FROM pending_events WHERE synced=0
-                ORDER BY id LIMIT 30""").fetchall()
+                ORDER BY id LIMIT 50""").fetchall()
 
-        gcs_client, db_client = get_cloud_runtime_clients()
-        if events and db_client is None:
-            _update_cloud_status(False, "Firestore client unavailable; events retained for retry", service="firestore")
-        if db_client is not None:
-            for event_id, ts, sev, desc, cam_id, event_uuid in events:
-                event_uuid = event_uuid or uuid.uuid4().hex
-                # Commit IDs before remote attempt so retries are idempotent.
-                with sqlite3.connect(CONFIG["DB_FILE"], timeout=10) as conn:
-                    conn.execute("UPDATE pending_events SET event_uuid=? WHERE id=?", (event_uuid, event_id))
-                try:
-                    db_client.collection("hazard_events").document(event_uuid).set({
-                        "event_id": event_uuid, "timestamp": ts, "severity": sev,
-                        "description": desc, "camera_id": cam_id,
-                        "synced_at": firestore.SERVER_TIMESTAMP,
-                    }, timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"])
-                    # Remove the temporary local record ONLY after remote ack.
-                    with sqlite3.connect(CONFIG["DB_FILE"], timeout=10) as conn:
-                        conn.execute("DELETE FROM pending_events WHERE id=?", (event_id,))
-                    _update_cloud_status(True, "Firestore hazard event synced", service="firestore")
-                except Exception as exc:
-                    _update_cloud_status(False,
-                        f"Firestore write failed ({type(exc).__name__}): {exc}",
-                        service="firestore")
-                    # Avoid holding a DB lock during a network failure/retry.
-                    break
+        for event_id, ts, severity, description, camera_id, event_uuid in rows:
+            event_uuid = event_uuid or uuid.uuid4().hex
+            payload = {
+                "event_id": event_uuid,
+                "timestamp": ts,
+                "severity": severity,
+                "description": description or "",
+                "camera_id": camera_id or "CAM_01",
+                "backup_type": "hazard_event",
+            }
+            try:
+                # Stable object name makes retries idempotent (safe to overwrite).
+                bucket.blob(f"cybervision_alerts/{event_uuid}.json").upload_from_string(
+                    json.dumps(payload, ensure_ascii=False, default=str),
+                    content_type="application/json",
+                    timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"],
+                )
+                with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+                    conn.execute("PRAGMA busy_timeout=15000")
+                    conn.execute("""UPDATE hazard_history SET storage_synced=1
+                        WHERE event_uuid=?""", (event_uuid,))
+                    conn.execute("DELETE FROM pending_events WHERE id=?", (event_id,))
+                _update_cloud_status(True, "Hazard event JSON uploaded to Cloud Storage",
+                                     service="storage")
+            except Exception as exc:
+                _update_cloud_status(False,
+                    f"Cloud Storage event upload: {type(exc).__name__}: {exc}",
+                    service="storage")
+                break
 
-        pending_dir = CONFIG["PENDING_UPLOADS_DIR"]
-        images_pending = os.path.isdir(pending_dir) and any(
-            name.endswith(".jpg") for name in os.listdir(pending_dir))
-        if images_pending and gcs_client is None:
-            _update_cloud_status(False, "Cloud Storage client unavailable; images retained for retry", service="storage")
-        if gcs_client is not None and images_pending:
-            flush_pending_cloud_uploads(gcs_client)
+        # Images and their richer detection metadata are uploaded independently.
+        # The JSON object may safely overwrite the compact event JSON above.
+        flush_pending_cloud_uploads(gcs_client)
     except Exception as exc:
-        _update_cloud_status(False, f"Cloud sync error: {type(exc).__name__}: {exc}")
+        _update_cloud_status(False, f"Cloud sync error: {type(exc).__name__}: {exc}",
+                             service="storage")
     finally:
         CLOUD_SYNC_LOCK.release()
-
 
 def sync_worker_loop() -> None:
     while True:
@@ -395,29 +452,37 @@ def sync_worker_loop() -> None:
             LOG.exception("Unexpected cloud worker failure: %s", exc)
         time.sleep(CONFIG["CLOUD_SYNC_RETRY_SEC"])
 
-@st.cache_resource(show_spinner=False)
 def _start_sync_thread_once() -> bool:
-    # A hosted app serves many sessions from one process; start exactly one thread.
+    """One worker for the entire Streamlit process, with a persistent reference."""
     init_db()
-    threading.Thread(target=sync_worker_loop, daemon=True, name="cybervision-sync").start()
+    with CLOUD_CLIENTS_LOCK:
+        worker = CLOUD_CLIENTS.get("worker")
+        if worker is None or not worker.is_alive():
+            worker = threading.Thread(target=sync_worker_loop, daemon=True,
+                                      name="cybervision-sync")
+            CLOUD_CLIENTS["worker"] = worker
+            worker.start()
     return True
 
 
 def start_sync_thread() -> None:
-    """Initialize cloud clients on Streamlit's script thread, then retry in background."""
+    """Initialize GCS credentials and start one automatic retry worker."""
     configure_cloud_from_secrets()
-    gcs, db = get_gcp_clients() if GCP_AVAILABLE else (None, None)
+    gcs, _ = get_gcp_clients() if GCS_AVAILABLE else (None, None)
     with CLOUD_CLIENTS_LOCK:
-        CLOUD_CLIENTS.update(storage=gcs, firestore=db)
-    # The old toggle was removed. Every confirmed hazard is queued regardless
-    # of whether authentication or the network is currently available.
+        CLOUD_CLIENTS.update(storage=gcs, firestore=None)
+    # Always queue events locally; the worker retries GCS when credentials or
+    # network connectivity become available. No Firestore package/API required.
     st.session_state.cloud_sync_enabled = True
-    if not GCS_AVAILABLE or not FIRESTORE_AVAILABLE:
-        LOG.warning("Google Cloud backends missing: Storage=%s Firestore=%s", GCS_AVAILABLE, FIRESTORE_AVAILABLE)
-    if gcs is None or db is None:
+    if not GCS_AVAILABLE:
+        _update_cloud_status(False,
+            "google-cloud-storage is missing; events remain in local SQLite",
+            service="storage")
+    elif gcs is None:
         with CLOUD_STATUS_LOCK:
-            last_failure = CLOUD_STATUS.get("last_error", "cloud clients unavailable")
-        LOG.warning("Cloud uploads will retry after configuration is repaired: %s", last_failure)
+            last_failure = CLOUD_STATUS.get("last_error", "Cloud Storage client unavailable")
+        LOG.warning("Cloud Storage uploads will retry after configuration is repaired: %s",
+                    last_failure)
     _start_sync_thread_once()
 
 
@@ -1731,66 +1796,38 @@ def _normalize_service_account(info: dict) -> dict:
 
 
 def get_gcp_clients() -> Tuple[Optional[Any], Optional[Any]]:
-    """Initialize Storage and Firestore independently with deployment credentials.
+    """Create the Google Cloud Storage client; Firestore is not required."""
+    gcs, _ = get_cloud_runtime_clients()
+    if gcs is not None:
+        return gcs, None
+    if not GCS_AVAILABLE:
+        _update_cloud_status(False, "google-cloud-storage is not installed", service="storage")
+        return None, None
 
-    This function runs only on the Streamlit script thread. Worker threads use
-    the clients already shared through CLOUD_CLIENTS. Failed initialization is
-    logged, never silently mistaken for an offline Wi-Fi connection.
-    """
-    gcs, db = get_cloud_runtime_clients()
-    if gcs is not None and db is not None:
-        return gcs, db
-
-    credentials = None
-    project = None
     try:
         info = _get_gcp_service_account_info()
-        if info is not None:
-            if not GOOGLE_AUTH_AVAILABLE:
-                raise RuntimeError("google-auth is not installed")
-            required = ("client_email", "private_key", "token_uri")
-            missing = [key for key in required if not info.get(key)]
-            if missing:
-                raise ValueError("Cloud service account is missing: " + ", ".join(missing))
-            credentials = gcp_service_account.Credentials.from_service_account_info(info)
-            project = info.get("project_id") or _get_secret("GCP_PROJECT_ID")
-        else:
-            adc_configured = bool(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-                                  or os.environ.get("K_SERVICE")
-                                  or os.environ.get("GAE_ENV"))
-            if not adc_configured:
-                raise RuntimeError("No Google Cloud service account was loaded. "
-                                   "Google OAuth login credentials do not authorize uploads.")
-            import google.auth
-            credentials, detected_project = google.auth.default(
-                scopes=["https://www.googleapis.com/auth/cloud-platform"])
-            project = _get_secret("GCP_PROJECT_ID") or detected_project
-        if not project:
-            raise ValueError("Google Cloud project_id is required")
+        if not info:
+            raise RuntimeError("No service account found in Streamlit secrets")
+        if not GOOGLE_AUTH_AVAILABLE:
+            raise RuntimeError("google-auth is not installed")
+        required = ("project_id", "client_email", "private_key", "token_uri")
+        missing = [key for key in required if not info.get(key)]
+        if missing:
+            raise ValueError("Service account is missing: " + ", ".join(missing))
+        credentials = gcp_service_account.Credentials.from_service_account_info(info)
+        project = str(_get_secret("GCP_PROJECT_ID") or info["project_id"]).strip()
+        client = storage.Client(credentials=credentials, project=project)
+        with CLOUD_CLIENTS_LOCK:
+            CLOUD_CLIENTS["storage"] = client
+            CLOUD_CLIENTS["firestore"] = None
+        _update_cloud_status(True, f"Cloud Storage client initialized for project {project}",
+                             service="storage")
+        return client, None
     except Exception as exc:
-        _update_cloud_status(False, f"Google Cloud authentication: {type(exc).__name__}: {exc}")
-        return gcs, db
-
-    if gcs is None:
-        if not GCS_AVAILABLE:
-            _update_cloud_status(False, "google-cloud-storage is missing", service="storage")
-        else:
-            try:
-                gcs = storage.Client(credentials=credentials, project=project)
-            except Exception as exc:
-                _update_cloud_status(False, f"Storage client: {type(exc).__name__}: {exc}", service="storage")
-    if db is None:
-        if not FIRESTORE_AVAILABLE:
-            _update_cloud_status(False, "google-cloud-firestore is missing", service="firestore")
-        else:
-            try:
-                db = firestore.Client(credentials=credentials, project=project)
-            except Exception as exc:
-                _update_cloud_status(False, f"Firestore client: {type(exc).__name__}: {exc}", service="firestore")
-
-    with CLOUD_CLIENTS_LOCK:
-        CLOUD_CLIENTS.update(storage=gcs, firestore=db)
-    return gcs, db
+        _update_cloud_status(False,
+            f"Google Cloud Storage initialization: {type(exc).__name__}: {exc}",
+            service="storage")
+        return None, None
 
 
 def get_cloud_bucket_name() -> str:
@@ -2739,6 +2776,9 @@ def flush_pending_cloud_uploads(client=None) -> None:
                 image_bytes, content_type="image/jpeg", timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"])
             bucket.blob(f"cybervision_alerts/{event_uuid}.json").upload_from_string(
                 meta_bytes, content_type="application/json", timeout=CONFIG["CLOUD_WRITE_TIMEOUT_SEC"])
+            with sqlite3.connect(CONFIG["DB_FILE"], timeout=15) as conn:
+                conn.execute("UPDATE hazard_history SET storage_synced=1 WHERE event_uuid=?",
+                             (event_uuid,))
             os.remove(image_path)
             os.remove(meta_path)
             _update_cloud_status(True, "Storage image and metadata uploaded", service="storage")
@@ -2749,8 +2789,11 @@ def flush_pending_cloud_uploads(client=None) -> None:
 
 
 def upload_to_google_cloud_async(frame: np.ndarray, alert: Dict[str, Any],
-                                 cloud_sync_enabled: bool) -> None:
-    """Durably queue a confirmed hazard; retry even after temporary auth failures."""
+                                 cloud_sync_enabled: bool) -> bool:
+    """Queue to SQLite and JPEG/JSON locally before any cloud request.
+
+    Return False if a required local write fails, so detection can retry later.
+    """
     event_uuid = uuid.uuid4().hex
     event = {**alert, "event_id": event_uuid, "camera_id": "CAM_01"}
     try:
@@ -2759,16 +2802,15 @@ def upload_to_google_cloud_async(frame: np.ndarray, alert: Dict[str, Any],
                            cloud_enabled=True)
     except Exception as exc:
         _update_cloud_status(False, f"SQLite event queue: {type(exc).__name__}: {exc}")
-    # Queue image *even when credentials are not configured yet*. Previously
-    # "cloud_sync_enabled=False" lost the image and marked the event synced.
+        return False
+    # Write to disk even when credentials are missing or the network is offline.
     if not _queue_image_for_later_upload(frame, event):
-        return
-    gcs, db = get_cloud_runtime_clients()
-    if gcs is None and db is None:
-        LOG.warning("Cloud clients unavailable; event %s retained for automatic retry", event_uuid)
-        return
-    threading.Thread(target=sync_cloud_once, daemon=True,
-                     name="cybervision-upload").start()
+        return False
+    gcs, _ = get_cloud_runtime_clients()
+    if gcs is not None:
+        threading.Thread(target=sync_cloud_once, daemon=True,
+                         name="cybervision-upload").start()
+    return True
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -3009,11 +3051,11 @@ def run_detection_pipeline(
         # New hazard type is a new event even within the upload cool-down.
         if (now - st.session_state.get("last_cloud_upload_ts", 0.0) >= CONFIG["CLOUD_UPLOAD_MIN_INTERVAL_SEC"]
                 or hazard_type != st.session_state.get("last_cloud_hazard_type", "")):
-            st.session_state.last_cloud_upload_ts = now
-            st.session_state.last_cloud_hazard_type = hazard_type
-            upload_to_google_cloud_async(
+            if upload_to_google_cloud_async(
                 frame, dict(alert), bool(st.session_state.cloud_sync_enabled)
-            )
+            ):
+                st.session_state.last_cloud_upload_ts = now
+                st.session_state.last_cloud_hazard_type = hazard_type
 
     return {
         "annotated_frame": yolo_result.get("annotated_frame", frame),
@@ -3727,6 +3769,77 @@ def render_video_feed() -> None:
     live_camera_fragment()
 
 
+def cloud_write_self_test() -> Dict[str, str]:
+    """Write and clean up one probe per backend. Invoked only by signed-in user."""
+    gcs, db = get_gcp_clients()
+    results = {}
+    probe_id = uuid.uuid4().hex
+    if gcs is None:
+        results["Cloud Storage"] = "No client. Check credentials and installed packages."
+    else:
+        blob = gcs.bucket(get_cloud_bucket_name()).blob(f"cybervision_diagnostics/{probe_id}.txt")
+        try:
+            blob.upload_from_string(b"CyberVision cloud write test", content_type="text/plain", timeout=8)
+            results["Cloud Storage"] = "Write succeeded"
+            try:
+                blob.delete(timeout=8)
+            except Exception as exc:
+                results["Cloud Storage"] += f"; cleanup failed: {type(exc).__name__}: {str(exc)[:300]}"
+        except Exception as exc:
+            results["Cloud Storage"] = f"Write failed: {type(exc).__name__}: {str(exc)[:500]}"
+    if db is None:
+        results["Firestore"] = "No client. Check credentials and installed packages."
+    else:
+        doc = db.collection("_cybervision_diagnostics").document(probe_id)
+        try:
+            doc.set({"test": True, "checked_at": time.time()}, timeout=8)
+            results["Firestore"] = "Write succeeded"
+            try:
+                doc.delete(timeout=8)
+            except Exception as exc:
+                results["Firestore"] += f"; cleanup failed: {type(exc).__name__}: {str(exc)[:300]}"
+        except Exception as exc:
+            results["Firestore"] = f"Write failed: {type(exc).__name__}: {str(exc)[:500]}"
+    return results
+
+
+def render_cloud_diagnostics() -> None:
+    """Separate logging/diagnostics from camera display and throttling banners."""
+    with st.expander("Local SQLite & cloud sync diagnostics", expanded=False):
+        events, images = pending_cloud_counts()
+        with CLOUD_STATUS_LOCK:
+            status = dict(CLOUD_STATUS)
+        gcs, db = get_cloud_runtime_clients()
+        st.caption(f"Server SQLite database: {os.path.abspath(CONFIG['DB_FILE'])}")
+        st.caption("This SQLite file is stored on the application server. Streamlit Cloud may "
+                   "discard local files on restart or redeployment; Cloud Storage is the durable backup.")
+        st.write(f"Pending uploads: {events} event(s), {images} image(s)")
+        st.write(f"Storage client: {'initialized' if gcs else 'unavailable'}; "
+                 f"Firestore client: {'initialized' if db else 'unavailable'}")
+        st.write(f"Cloud Storage bucket: {get_cloud_bucket_name()}")
+        for service, key in (("Firestore", "firestore_error"), ("Cloud Storage", "storage_error")):
+            err = status.get(key)
+            if err:
+                st.write(f"{service} last error: {str(err)[:600]}")
+        if status.get("last_error") and not (status.get("firestore_error") or status.get("storage_error")):
+            st.write(f"Cloud last error: {str(status['last_error'])[:600]}")
+        if status.get("last_success"):
+            st.caption(f"Last successful operation: {str(status['last_success'])[:200]}")
+        if st.button("Test cloud write access", key="test_cloud_write_btn",
+                     help="Writes one temporary test item to each cloud backend, then deletes it"):
+            with st.spinner("Testing Cloud Storage and Firestore write permissions..."):
+                st.session_state["cloud_probe_result"] = cloud_write_self_test()
+        for service, result in st.session_state.get("cloud_probe_result", {}).items():
+            st.write(f"{service}: {result}")
+        try:
+            saved = read_local_hazard_history()
+            st.write(f"Saved local hazard records (showing up to 150): {len(saved)}")
+            if not saved.empty:
+                st.dataframe(saved, use_container_width=True, hide_index=True)
+        except Exception as exc:
+            st.write(f"Could not read local hazard history: {type(exc).__name__}: {exc}")
+
+
 # =============================================================================
 # DATA LOGS (includes Export Reports)
 # =============================================================================
@@ -3783,13 +3896,15 @@ def render_data_logs_page() -> None:
 
     with reset_col:
         st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
-        if st.button("Reset logs", icon=":material/restart_alt:", use_container_width=True, key="reset_logs_btn"):
+        if st.button("Reset logs", icon=":material/restart_alt:", use_container_width=True,
+                     key="reset_logs_btn", help="Clears in-memory session logs only; SQLite history and pending uploads are preserved"):
             st.session_state.alert_history.clear()
             st.session_state.latency_history.clear()
             st.session_state.latest_detection = None
             st.session_state.yolo_severity = "NORMAL"
-            st.toast("Logs reset.")
+            st.toast("Session logs reset; saved SQLite hazard records were preserved.")
             st.rerun()
+
 
     if display_df is None:
         st.info("No events logged yet.")
@@ -3879,6 +3994,8 @@ def render_dashboard_page() -> None:
 # =============================================================================
 def main() -> None:
     init_session_state()
+    # Cloud uploads must resume even if nobody has signed in to the dashboard.
+    start_sync_thread()
 
     try:
         logged_in = bool(getattr(st.user, "is_logged_in", False))
@@ -3890,7 +4007,6 @@ def main() -> None:
         return
 
     start_resource_monitor()
-    start_sync_thread()
     inject_custom_css()
 
     # Export Reports was merged into Data Logs; keep old session state valid.
