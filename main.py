@@ -96,7 +96,7 @@ CONFIG: Dict[str, Any] = {
     "APP_TITLE": "CyberVision",
     "APP_SUBTITLE": "Edge Fire & Smoke AI",
     "VLM_MODEL": "moondream",
-    "YOLO_MODEL_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "best.pt"),
+    "YOLO_MODEL_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "YOLO_dataset.pt"),
     "YOLO_CONFIDENCE": 0.25,
     "YOLO_FIRE_CONFIDENCE": 0.45,
     "YOLO_SMOKE_CONFIDENCE": 0.45,
@@ -117,7 +117,7 @@ CONFIG: Dict[str, Any] = {
     "WEBRTC_AUTO_RECONNECT_AFTER_SEC": 20.0,
     "LOCAL_PIPELINE_INTERVAL_SEC": 0.75,
     "BUSY_FLAG_TIMEOUT_SEC": 6.0,
-    "YARA_RULE_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "hazard_rules.yar"),
+    "YARA_RULE_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "yara.yar"),
     "DB_FILE": "cybervision_buffer.db",
     "PENDING_UPLOADS_DIR": os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending_cloud_uploads"),
     "LOCAL_ARCHIVE_DIR": os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_hazard_backups"),
@@ -196,6 +196,7 @@ CLOUD_STATUS_LOCK = threading.Lock()
 CLOUD_STATUS: Dict[str, Any] = {
     "last_error": "",
     "last_success": "",
+    "last_sync_at": "",
     "storage_error": "",
     "storage_success": "",
     "updated_at": 0.0,
@@ -212,6 +213,7 @@ SYNC_WORKER_THREAD: Optional[threading.Thread] = None
 def _update_cloud_status(ok: bool, detail: str, service: str = "general") -> None:
     with CLOUD_STATUS_LOCK:
         CLOUD_STATUS["updated_at"] = time.time()
+        ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if service == "storage":
             if ok:
                 CLOUD_STATUS["storage_success"] = detail
@@ -220,6 +222,8 @@ def _update_cloud_status(ok: bool, detail: str, service: str = "general") -> Non
                 CLOUD_STATUS["storage_error"] = detail
         if ok:
             CLOUD_STATUS["last_success"] = detail
+            if "Uploaded" in detail or "initialized" in detail:
+                CLOUD_STATUS["last_sync_at"] = ts_str
             if service == "general" or not CLOUD_STATUS.get("storage_error"):
                 CLOUD_STATUS["last_error"] = ""
         else:
@@ -3155,11 +3159,6 @@ def _render_resource_metrics_body() -> None:
     if st.session_state.last_error:
         st.info("Model/YARA backend notice: Active fallback running.")
 
-    if not is_yolo_model_available():
-        with st.expander(":material/error: YOLO not active — details", expanded=True):
-            for label, value in get_yolo_debug_info().items():
-                st.text(f"{label}: {value}")
-
 
 def render_resource_metrics_panel() -> None:
     st.fragment(_render_resource_metrics_body, run_every=2.0)()
@@ -3668,16 +3667,13 @@ def render_cloud_diagnostics() -> None:
         c2.metric("Target Bucket", get_cloud_bucket_name())
         c3.metric("Pending Queue", f"{events} events / {images} imgs")
 
-        st.caption(
-            f"Local SQLite DB: `{os.path.abspath(CONFIG['DB_FILE'])}` | "
-            f"Local Image Archive: `{os.path.abspath(CONFIG['LOCAL_ARCHIVE_DIR'])}`"
-        )
-
         err = status.get("storage_error") or status.get("last_error")
         if err:
             st.error(f"Cloud Sync Error: {str(err)[:600]}")
-        if status.get("storage_success") or status.get("last_success"):
-            st.success(f"Last Cloud Sync: {status.get('storage_success') or status.get('last_success')}")
+        if status.get("last_sync_at"):
+            st.success(f"Last Cloud Sync: {status['last_sync_at']}")
+        elif status.get("storage_success") or status.get("last_success"):
+            st.success(f"Last Cloud Sync: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
         b1, b2 = st.columns(2)
         with b1:
