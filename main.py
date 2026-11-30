@@ -307,7 +307,7 @@ def init_db() -> None:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_hazard_history_event_uuid ON hazard_history(event_uuid)"
         )
-        
+
 def save_event_locally(
     timestamp: float,
     severity: str,
@@ -367,7 +367,7 @@ def read_local_hazard_history(limit: int = 200) -> pd.DataFrame:
                 local_image_path AS "Local Snapshot",
                 event_uuid AS "Event ID"
             FROM hazard_history
-            ORDER BY id DESC
+            ORDER BY rowid DESC
             LIMIT ?
             """,
             conn,
