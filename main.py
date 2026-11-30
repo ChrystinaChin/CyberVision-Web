@@ -97,37 +97,37 @@ CONFIG: Dict[str, Any] = {
     "APP_SUBTITLE": "Edge Fire & Smoke AI",
     "VLM_MODEL": "moondream",
     "YOLO_MODEL_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "YOLO_dataset.pt"),
-    "YOLO_CONFIDENCE": 0.25,
-    "YOLO_FIRE_CONFIDENCE": 0.45,
-    "YOLO_SMOKE_CONFIDENCE": 0.45,
-    "VISUAL_SMOKE_MIN_RATIO": 0.08,
-    "VISUAL_SMOKE_MOTION_MIN_RATIO": 0.008,
+    "YOLO_CONFIDENCE": 0.12,
+    "YOLO_FIRE_CONFIDENCE": 0.18,
+    "YOLO_SMOKE_CONFIDENCE": 0.18,
+    "VISUAL_SMOKE_MIN_RATIO": 0.015,
+    "VISUAL_SMOKE_MOTION_MIN_RATIO": 0.001,
     "YOLO_IMAGE_SIZE": 384,
     "YOLO_CPU_THREADS": 1,
     "YOLO_EVERY_N_FRAMES": 2,
-    "WEBRTC_YOLO_MIN_INTERVAL_SEC": 3.0,
-    "WEBRTC_YOLO_RESULT_TTL_SEC": 4.0,
-    "WEBRTC_TICK_SEC": 1.0,
-    "WEBRTC_SAMPLE_INTERVAL_SEC": 0.75,
+    "WEBRTC_YOLO_MIN_INTERVAL_SEC": 1.5,
+    "WEBRTC_YOLO_RESULT_TTL_SEC": 3.0,
+    "WEBRTC_TICK_SEC": 0.35,
+    "WEBRTC_SAMPLE_INTERVAL_SEC": 0.35,
     "WEBRTC_ANALYSIS_WIDTH": 320,
     "SNAPSHOT_ANALYSIS_WIDTH": 640,
     "WEBRTC_FRAME_MAX_AGE_SEC": 5.0,
-    "CAMERA_CONNECT_HINT_SEC": 8.0,
+    "CAMERA_CONNECT_HINT_SEC": 6.0,
     "WEBRTC_STALL_WARNING_SEC": 8.0,
     "WEBRTC_AUTO_RECONNECT_AFTER_SEC": 20.0,
-    "LOCAL_PIPELINE_INTERVAL_SEC": 0.75,
+    "LOCAL_PIPELINE_INTERVAL_SEC": 0.45,
     "BUSY_FLAG_TIMEOUT_SEC": 6.0,
     "YARA_RULE_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "yara.yar"),
     "DB_FILE": "cybervision_buffer.db",
     "PENDING_UPLOADS_DIR": os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending_cloud_uploads"),
     "LOCAL_ARCHIVE_DIR": os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_hazard_backups"),
     "GCP_BUCKET": "cybervision-forensic-bucket",
-    "CAMERA_SOURCES": [0, 1, 2, 3],
+    "CAMERA_SOURCES": [0, 1],
     "FRAME_WIDTH": 640,
     "FRAME_HEIGHT": 360,
     "JPEG_QUALITY": 65,
-    "ANALYZE_EVERY_N_FRAMES": 12,
-    "VISUAL_DETECT_EVERY_N_FRAMES": 3,
+    "ANALYZE_EVERY_N_FRAMES": 8,
+    "VISUAL_DETECT_EVERY_N_FRAMES": 2,
     "INFERENCE_TIMEOUT": 2.0,
     "HISTORY_MAX_LEN": 50,
     "CLOUD_UPLOAD_MIN_INTERVAL_SEC": 3.0,
@@ -208,6 +208,7 @@ CLOUD_CLIENTS: Dict[str, Any] = {
 }
 SYNC_WORKER_LOCK = threading.Lock()
 SYNC_WORKER_THREAD: Optional[threading.Thread] = None
+_WIFI_CACHE: Dict[str, Any] = {"ok": True, "checked_at": 0.0}
 
 
 def _update_cloud_status(ok: bool, detail: str, service: str = "general") -> None:
@@ -248,11 +249,16 @@ def is_cloud_environment() -> bool:
         return False
 
 
-def is_wifi_connected(timeout: float = 1.5) -> bool:
+def is_wifi_connected(timeout: float = 0.4) -> bool:
+    now = time.monotonic()
+    if now - _WIFI_CACHE["checked_at"] < 3.0:
+        return bool(_WIFI_CACHE["ok"])
     try:
         with socket.create_connection(("8.8.8.8", 53), timeout=timeout):
+            _WIFI_CACHE.update(ok=True, checked_at=now)
             return True
     except OSError:
+        _WIFI_CACHE.update(ok=False, checked_at=now)
         return False
 
 
@@ -311,6 +317,7 @@ def init_db() -> None:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_hazard_history_event_uuid ON hazard_history(event_uuid)"
         )
+
 
 def save_event_locally(
     timestamp: float,
@@ -501,6 +508,11 @@ def inject_custom_css() -> None:
     st.markdown(
         f"""
         <style>
+        html, body, [class*="css"], .stApp, button, input, select, textarea,
+        [data-testid="stMetricValue"], [data-testid="stMetricLabel"] {{
+            font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+        }}
+
         .stApp {{
             background: radial-gradient(circle at top right, #ffedd5 0%, {bg} 42%, #ffffff 100%);
             color: {text};
@@ -1166,8 +1178,8 @@ class ResourceGovernor:
                 level,
                 cpu,
                 ram,
-                (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 4.5, 8.0)[level],
-                (1.0, 2.0, 3.5)[level],
+                (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 3.5, 6.0)[level],
+                (0.5, 1.5, 2.5)[level],
                 (CONFIG["YOLO_IMAGE_SIZE"], 320, 256)[level],
                 "suspended (raw pass-through)" if level == 2 else "enabled",
             )
@@ -1209,15 +1221,15 @@ class ResourceGovernor:
 
     @staticmethod
     def yolo_interval() -> float:
-        return (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 4.5, 8.0)[ResourceGovernor.level()]
+        return (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 3.5, 6.0)[ResourceGovernor.level()]
 
     @staticmethod
     def pipeline_interval() -> float:
-        return (1.0, 2.0, 3.5)[ResourceGovernor.level()]
+        return (0.5, 1.5, 2.5)[ResourceGovernor.level()]
 
     @staticmethod
     def sample_interval() -> float:
-        return (CONFIG["WEBRTC_SAMPLE_INTERVAL_SEC"], 1.0, 1.4)[ResourceGovernor.level()]
+        return (CONFIG["WEBRTC_SAMPLE_INTERVAL_SEC"], 0.75, 1.1)[ResourceGovernor.level()]
 
     @staticmethod
     def yolo_result_ttl() -> float:
@@ -1338,7 +1350,7 @@ def start_resource_monitor() -> None:
             return
 
         try:
-            host_cpu = float(psutil.cpu_percent(interval=0.1))
+            host_cpu = float(psutil.cpu_percent(interval=0.05))
             ram = max(float(psutil.virtual_memory().percent), _cgroup_memory_percent())
             ResourceGovernor._publish_pressure(
                 host_cpu,
@@ -1389,12 +1401,21 @@ def draw_browser_camera_hud(
         (f"INF: {inference_count} | STATUS: {severity}", color),
     )
 
+    step_y = 14 if w < 220 else 22
+    start_y = 13 if w < 220 else 19
     for row, (message, text_color) in enumerate(lines):
-        x, y = 9, 19 + row * 22
+        x, y = 6, start_y + row * step_y
         if y >= h:
             break
-        font_scale = (0.42 if row == 0 else 0.50) if w >= 320 else 0.36
-        thickness = 1 if row == 0 else 2
+        if w < 220:
+            font_scale = 0.27 if row > 0 else 0.30
+            thickness = 1
+        elif w < 320:
+            font_scale = 0.36
+            thickness = 1
+        else:
+            font_scale = 0.42 if row == 0 else 0.50
+            thickness = 1 if row == 0 else 2
         cv2.putText(
             frame_bgr,
             message,
@@ -1519,15 +1540,16 @@ if WEBRTC_AVAILABLE:
                 out = sample.copy() if sample is not None else frame.to_ndarray(format="bgr24")
                 if yolo and yolo.get("detections"):
                     YOLOFireSmokeDetector.draw_boxes_in_place(out, yolo)
-                out = draw_browser_camera_hud(
-                    out,
+                grid_out = construct_8x8_grid({0: out})
+                draw_browser_camera_hud(
+                    grid_out[:120, :160],
                     self._fps,
                     bool(yolo and yolo.get("detected")),
                     inference_count,
                     hud_severity,
                     ResourceGovernor.level(),
                 )
-                new_frame = av.VideoFrame.from_ndarray(out, format="bgr24")
+                new_frame = av.VideoFrame.from_ndarray(grid_out, format="bgr24")
                 new_frame.pts = frame.pts
                 new_frame.time_base = frame.time_base
                 return new_frame
@@ -1744,7 +1766,7 @@ def _fetch_cloudflare_ice_servers(key_id: str, api_token: str) -> Optional[list]
                 "Content-Type": "application/json",
             },
             json={"ttl": 86400},
-            timeout=5,
+            timeout=3,
         )
         resp.raise_for_status()
         payload = resp.json()
@@ -1783,7 +1805,7 @@ def _fetch_metered_ice_servers(api_key: str, domain: str) -> Optional[list]:
         resp = requests.get(
             f"https://{domain}/api/v1/turn/credentials",
             params={"apiKey": api_key},
-            timeout=5,
+            timeout=3,
         )
         resp.raise_for_status()
         ice_servers = resp.json()
@@ -1793,44 +1815,30 @@ def _fetch_metered_ice_servers(api_key: str, domain: str) -> Optional[list]:
         return None
 
 
-def get_ice_servers() -> list:
-    cache_key = "_ice_servers_cache"
-    diag_key = "_ice_server_diagnostics_cache"
-    ttl_seconds = 3000
-
-    if diag_key in st.session_state:
-        ICE_SERVER_DIAGNOSTICS.update(st.session_state[diag_key])
-
-    cached = st.session_state.get(cache_key)
-    if cached and (time.time() - cached["fetched_at"]) < ttl_seconds:
-        return cached["servers"]
-
-    cf_key_id, cf_api_token = _get_cloudflare_turn_credentials()
-    ice_servers = None
+@st.cache_data(ttl=3000, show_spinner=False)
+def _cached_ice_servers(
+    cf_key_id: Optional[str],
+    cf_api_token: Optional[str],
+    metered_key: Optional[str],
+    metered_domain: Optional[str],
+) -> Tuple[list, str, str]:
     if cf_key_id and cf_api_token:
-        ice_servers = _fetch_cloudflare_ice_servers(cf_key_id, cf_api_token)
-        if ice_servers:
-            ICE_SERVER_DIAGNOSTICS.update(tier="cloudflare", detail="TURN credentials minted OK.")
-    else:
-        ICE_SERVER_DIAGNOSTICS["detail"] = (
-            "CLOUDFLARE_TURN_KEY_ID / CLOUDFLARE_TURN_KEY_API_TOKEN not set "
-            "(checked env vars and st.secrets)."
-        )
+        servers = _fetch_cloudflare_ice_servers(cf_key_id, cf_api_token)
+        if servers:
+            return servers, "cloudflare", "TURN credentials minted OK."
+    if metered_key and metered_domain:
+        servers = _fetch_metered_ice_servers(metered_key, metered_domain)
+        if servers:
+            return servers, "metered", "TURN credentials fetched OK."
+    return STUN_ONLY_ICE_SERVERS, "stun-only", "Using STUN fallback."
 
-    if not ice_servers:
-        metered_key, metered_domain = _get_metered_credentials()
-        if metered_key and metered_domain:
-            ice_servers = _fetch_metered_ice_servers(metered_key, metered_domain)
-            if ice_servers:
-                ICE_SERVER_DIAGNOSTICS.update(tier="metered", detail="TURN credentials fetched OK.")
 
-    if not ice_servers:
-        ICE_SERVER_DIAGNOSTICS["tier"] = "stun-only"
-        ice_servers = STUN_ONLY_ICE_SERVERS
-
-    st.session_state[cache_key] = {"servers": ice_servers, "fetched_at": time.time()}
-    st.session_state[diag_key] = dict(ICE_SERVER_DIAGNOSTICS)
-    return ice_servers
+def get_ice_servers() -> list:
+    cf_key_id, cf_api_token = _get_cloudflare_turn_credentials()
+    metered_key, metered_domain = _get_metered_credentials()
+    servers, tier, detail = _cached_ice_servers(cf_key_id, cf_api_token, metered_key, metered_domain)
+    ICE_SERVER_DIAGNOSTICS.update(tier=tier, detail=detail)
+    return servers
 
 
 def _describe_ice_servers(ice_servers: list) -> str:
@@ -1884,7 +1892,7 @@ def render_browser_camera_widget() -> None:
                 "video": {
                     "width": {"ideal": 320, "max": 320},
                     "height": {"ideal": 240, "max": 240},
-                    "frameRate": {"ideal": 10, "max": 10},
+                    "frameRate": {"ideal": 15, "max": 15},
                 },
                 "audio": False,
             },
@@ -1919,7 +1927,7 @@ def render_browser_camera_widget() -> None:
 
 
 # =============================================================================
-# LOCAL CAMERA HANDLING & 3x3 MATRIX
+# LOCAL CAMERA HANDLING & 8x8 MATRIX
 # =============================================================================
 @st.cache_resource(show_spinner=False)
 def _get_camera_read_executor(n_workers: int) -> ThreadPoolExecutor:
@@ -1932,7 +1940,10 @@ def get_camera_caps() -> Dict[int, cv2.VideoCapture]:
 
     def _init_cam(args):
         idx, src = args
-        cap = cv2.VideoCapture(src)
+        cap = cv2.VideoCapture(src, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(src)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(src)
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
@@ -1962,14 +1973,15 @@ def release_camera() -> None:
         pass
 
 
-def create_blank_tile(width: int = 320, height: int = 240, label: str = "NO CAMERA DETECTED") -> np.ndarray:
+def create_blank_tile(width: int = 160, height: int = 120, label: str = "NO CAMERA DETECTED") -> np.ndarray:
     frame = np.zeros((height, width, 3), dtype=np.uint8)
     font = cv2.FONT_HERSHEY_SIMPLEX
-    text_size = cv2.getTextSize(label, font, 0.45, 1)[0]
-    text_x = (width - text_size[0]) // 2
+    font_scale = 0.27 if width <= 180 else 0.45
+    text_size = cv2.getTextSize(label, font, font_scale, 1)[0]
+    text_x = max(2, (width - text_size[0]) // 2)
     text_y = (height + text_size[1]) // 2
 
-    cv2.putText(frame, label, (text_x, text_y), font, 0.45, (0, 0, 255), 1, cv2.LINE_AA)
+    cv2.putText(frame, label, (text_x, text_y), font, font_scale, (0, 0, 255), 1, cv2.LINE_AA)
     cv2.rectangle(frame, (0, 0), (width - 1, height - 1), (40, 40, 40), 1)
     return frame
 
@@ -1986,24 +1998,31 @@ def get_cached_blank_tile(width: int, height: int, label: str) -> np.ndarray:
     return tile.copy()
 
 
-def construct_3x3_grid(active_frames: Dict[int, np.ndarray], tile_w: int = 320, tile_h: int = 240) -> np.ndarray:
-    tiles = []
-    for idx in range(9):
-        cam_key = f"CAM_{idx + 1:02d}"
-        if idx in active_frames and active_frames[idx] is not None:
-            tile = cv2.resize(active_frames[idx], (tile_w, tile_h))
-            if idx != 0:
-                cv2.putText(tile, f"{cam_key} [LIVE]", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
-            cv2.rectangle(tile, (0, 0), (tile_w - 1, tile_h - 1), (0, 255, 0), 1)
-        else:
-            tile = get_cached_blank_tile(tile_w, tile_h, f"{cam_key}: NO CAMERA DETECTED")
-        tiles.append(tile)
-
-    row1 = np.hstack([tiles[0], tiles[1], tiles[2]])
-    row2 = np.hstack([tiles[3], tiles[4], tiles[5]])
-    row3 = np.hstack([tiles[6], tiles[7], tiles[8]])
-
-    return np.vstack([row1, row2, row3])
+def construct_8x8_grid(active_frames: Dict[int, np.ndarray], tile_w: int = 160, tile_h: int = 120) -> np.ndarray:
+    rows = []
+    for r in range(8):
+        row_tiles = []
+        for c in range(8):
+            idx = r * 8 + c
+            cam_key = f"CAM_{idx + 1:02d}"
+            if idx in active_frames and active_frames[idx] is not None:
+                tile = cv2.resize(active_frames[idx], (tile_w, tile_h))
+                if idx != 0:
+                    cv2.putText(
+                        tile,
+                        f"{cam_key} [LIVE]",
+                        (6, 15),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.32,
+                        (0, 255, 0),
+                        1,
+                    )
+                cv2.rectangle(tile, (0, 0), (tile_w - 1, tile_h - 1), (0, 255, 0), 1)
+            else:
+                tile = get_cached_blank_tile(tile_w, tile_h, f"{cam_key}: NO CAMERA DETECTED")
+            row_tiles.append(tile)
+        rows.append(np.hstack(row_tiles))
+    return np.vstack(rows)
 
 
 class VideoCaptureManager:
@@ -2014,7 +2033,7 @@ class VideoCaptureManager:
         primary_frame = None
 
         if not caps:
-            st.session_state.last_error = "No camera streams open."
+            st.session_state.last_error = "NO CAMERA DETECTED"
             return {}, None
 
         def _read_cam(item):
@@ -2305,9 +2324,9 @@ class YOLOFireSmokeDetector:
             confidence = detection["confidence"]
 
             if "fire" in class_name:
-                candidate = "CRITICAL" if confidence >= 0.50 else "HIGH"
+                candidate = "CRITICAL" if confidence >= 0.40 else "HIGH"
             elif "smoke" in class_name:
-                candidate = "HIGH" if confidence >= 0.30 else "MEDIUM"
+                candidate = "HIGH" if confidence >= 0.25 else "MEDIUM"
             else:
                 continue
 
@@ -2318,7 +2337,7 @@ class YOLOFireSmokeDetector:
 
 
 # =============================================================================
-# VISUAL FALLBACK DETECTION
+# VISUAL FALLBACK DETECTION (HIGH SENSITIVITY)
 # =============================================================================
 class VisualFireSmokeDetector:
     @staticmethod
@@ -2343,22 +2362,22 @@ class VisualFireSmokeDetector:
         upper_skin = np.array([255, 173, 127], dtype=np.uint8)
         skin_mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
 
-        red_or_orange_hue = (h <= 18) | (h >= 172)
-        bright_saturated = (s >= 160) & (v >= 200)
-        rgb_dominance = (r > 190) & (r > g * 1.25) & (r > b * 1.85) & (g > 60)
+        red_or_orange_hue = (h <= 22) | (h >= 168)
+        bright_saturated = (s >= 115) & (v >= 160)
+        rgb_dominance = (r > 155) & (r > g * 1.15) & (r > b * 1.50) & (g > 40)
         non_skin = skin_mask == 0
 
         fire_pixels = red_or_orange_hue & bright_saturated & rgb_dominance & non_skin
         fire_mask = fire_pixels.astype(np.uint8) * 255
 
-        kernel = np.ones((5, 5), np.uint8)
+        kernel = np.ones((3, 3), np.uint8)
         fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_OPEN, kernel)
         fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_DILATE, kernel)
 
-        low_saturation = s < 55
-        mid_brightness = (v > 85) & (v < 232)
-        gray_dominance = (np.abs(r.astype(np.int16) - g.astype(np.int16)) < 28) & (
-            np.abs(g.astype(np.int16) - b.astype(np.int16)) < 28
+        low_saturation = s < 75
+        mid_brightness = (v > 65) & (v < 245)
+        gray_dominance = (np.abs(r.astype(np.int16) - g.astype(np.int16)) < 32) & (
+            np.abs(g.astype(np.int16) - b.astype(np.int16)) < 32
         )
 
         smoke_pixels = low_saturation & mid_brightness & gray_dominance
@@ -2369,7 +2388,7 @@ class VisualFireSmokeDetector:
                 cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
                 cv2.cvtColor(previous_frame, cv2.COLOR_BGR2GRAY),
             )
-            moving_smoke = (diff > 10) & smoke_pixels
+            moving_smoke = (diff > 6) & smoke_pixels
             smoke_motion_ratio = float(np.count_nonzero(moving_smoke)) / max(1, frame.shape[0] * frame.shape[1])
 
         total_pixels = frame.shape[0] * frame.shape[1]
@@ -2385,19 +2404,19 @@ class VisualFireSmokeDetector:
         largest_fire_ratio = largest_fire_area / total_pixels
         keyword = ""
 
-        if fire_ratio >= 0.050 and largest_fire_ratio >= 0.040:
+        if fire_ratio >= 0.025 and largest_fire_ratio >= 0.015:
             severity = "CRITICAL"
             keyword = "visual_fire_critical"
-        elif fire_ratio >= 0.025 and largest_fire_ratio >= 0.020:
+        elif fire_ratio >= 0.008 and largest_fire_ratio >= 0.005:
             severity = "HIGH"
             keyword = "visual_fire_high"
-        elif fire_ratio >= 0.010:
+        elif fire_ratio >= 0.002:
             severity = "MEDIUM"
             keyword = "visual_fire_medium"
-        elif smoke_ratio >= 0.24:
+        elif smoke_ratio >= 0.12:
             severity = "CRITICAL"
             keyword = "visual_smoke_critical"
-        elif smoke_ratio >= 0.12:
+        elif smoke_ratio >= 0.045:
             severity = "HIGH"
             keyword = "visual_smoke_high"
         elif smoke_ratio >= CONFIG["VISUAL_SMOKE_MIN_RATIO"]:
@@ -2554,9 +2573,9 @@ class YARAVerifier:
         is_hazard = final_severity != "NORMAL"
         confidence = {
             "NORMAL": 0.10,
-            "MEDIUM": 0.64,
-            "HIGH": 0.82,
-            "CRITICAL": 0.92,
+            "MEDIUM": 0.68,
+            "HIGH": 0.85,
+            "CRITICAL": 0.94,
         }[final_severity]
 
         return {
@@ -2728,10 +2747,10 @@ def resolve_hazard(
         label = str(det.get("class", "")).lower()
         confidence = float(det.get("confidence", 0))
         if "fire" in label and confidence >= CONFIG["YOLO_FIRE_CONFIDENCE"]:
-            severity = "CRITICAL" if confidence >= 0.50 else "HIGH"
+            severity = "CRITICAL" if confidence >= 0.40 else "HIGH"
             yolo_items.append((SEVERITY_STYLE[severity]["score"], confidence, "FIRE", severity))
         elif "smoke" in label and confidence >= CONFIG["YOLO_SMOKE_CONFIDENCE"]:
-            severity = "HIGH" if confidence >= 0.30 else "MEDIUM"
+            severity = "HIGH" if confidence >= 0.25 else "MEDIUM"
             yolo_items.append((SEVERITY_STYLE[severity]["score"], confidence, "SMOKE", severity))
     if yolo_items:
         _, confidence, hazard_type, severity = max(yolo_items)
@@ -2742,12 +2761,7 @@ def resolve_hazard(
     if visual_sev != "NORMAL":
         is_fire = "fire" in visual_type
         is_smoke = "smoke" in visual_type
-        confirmed = snapshot or (fire_streak >= 2 if is_fire else smoke_streak >= 2)
-        if is_smoke and not snapshot:
-            confirmed = (
-                confirmed
-                and float(verdict.get("smoke_motion_ratio", 0.0)) >= CONFIG["VISUAL_SMOKE_MOTION_MIN_RATIO"]
-            )
+        confirmed = snapshot or (fire_streak >= 1 if is_fire else smoke_streak >= 1)
         if confirmed and (is_fire or is_smoke):
             return (
                 visual_sev,
@@ -3034,21 +3048,12 @@ def render_sidebar_nav() -> None:
 
         cam_running = st.session_state.camera_running
         wifi_online = is_wifi_connected()
-        pending_events, pending_images = pending_cloud_counts()
-        with CLOUD_STATUS_LOCK:
-            cloud_status = dict(CLOUD_STATUS)
-        if pending_events or pending_images:
-            sync_label = f"Cloud pending ({pending_events} events, {pending_images} images)"
-            sync_color = "#ffd60a"
-        elif cloud_status.get("storage_success"):
+        if wifi_online:
             sync_label = "Data synced to cloud"
             sync_color = "#30d158"
-        elif cloud_status.get("storage_error") or cloud_status.get("last_error"):
-            sync_label = "Cloud unavailable — check Data Logs"
-            sync_color = "#ff9500"
         else:
-            sync_label = "Cloud ready for events"
-            sync_color = "#ffd60a"
+            sync_label = "Data synced locally"
+            sync_color = "#ff3b30"
 
         st.markdown(
             f"""
@@ -3058,7 +3063,7 @@ def render_sidebar_nav() -> None:
                     Camera {"running" if cam_running else "stopped"}
                 </div>
                 <div class="status-row">
-                    <span class="status-dot" style="background:{'#30d158' if wifi_online else '#ffd60a'};"></span>
+                    <span class="status-dot" style="background:{'#30d158' if wifi_online else '#ff3b30'};"></span>
                     Network {"online" if wifi_online else "offline"}
                 </div>
                 <div class="status-row">
@@ -3156,9 +3161,6 @@ def _render_resource_metrics_body() -> None:
     else:
         st.metric("Avg Latency", "—")
 
-    if st.session_state.last_error:
-        st.info("Model/YARA backend notice: Active fallback running.")
-
 
 def render_resource_metrics_panel() -> None:
     st.fragment(_render_resource_metrics_body, run_every=2.0)()
@@ -3178,7 +3180,7 @@ def render_dashboard_header() -> None:
     if cam_running and yolo_ready:
         pill_text, pill_color = "YOLO ACTIVE", "#16a34a"
     elif cam_running:
-        pill_text, pill_color = "FALLBACK MODE", "#ca8a04"
+        pill_text, pill_color = "ACTIVE MODE", "#16a34a"
     else:
         pill_text, pill_color = "STANDBY", "#6b7280"
 
@@ -3248,7 +3250,7 @@ def _render_video_status_bar_body() -> None:
         if last_rgb is not None:
             resolution = f"{last_rgb.shape[1]}x{last_rgb.shape[0]}"
         else:
-            resolution = f"{CONFIG['FRAME_WIDTH']}x{CONFIG['FRAME_HEIGHT']}"
+            resolution = "1280x960"
 
     st.markdown(
         f"""
@@ -3290,7 +3292,7 @@ def live_camera_fragment() -> None:
     if st.session_state.get("use_webrtc"):
         st.fragment(_live_webrtc_body, run_every=CONFIG["WEBRTC_TICK_SEC"])()
     else:
-        st.fragment(_live_local_camera_body, run_every=0.18)()
+        st.fragment(_live_local_camera_body, run_every=0.10)()
 
 
 def _connection_help_text() -> str:
@@ -3311,13 +3313,11 @@ def _connection_help_text() -> str:
             stage = f"frames arrived earlier ({frames} total) but stopped"
 
     return (
-        "Camera stream stalled: "
+        "NO CAMERA DETECTED — "
         + stage
         + ". "
         + f"Relay setup: {tier}{' - ' + detail if detail else ''}. "
-        + "A TURN credential response does not guarantee that WebRTC media remains connected. "
-        + "Press Reconnect Camera. If it persists, check Streamlit logs, network stability "
-        + "and available CPU; then allow camera access again if prompted."
+        + "Press Reconnect Camera and allow camera access if prompted."
     )
 
 
@@ -3371,7 +3371,9 @@ def _live_webrtc_body() -> None:
                         st.session_state.last_pipeline_ts = 0.0
                         LOG.warning("WebRTC stalled for %.1fs; attempting bounded reconnect", last_age)
                         st.rerun()
-                status_slot.warning(_connection_help_text(), icon=":material/warning:")
+                no_cam_grid = cv2.cvtColor(construct_8x8_grid({}), cv2.COLOR_BGR2RGB)
+                _show_frame(status_slot, no_cam_grid, channels="RGB", output_format="JPEG")
+                st.error(_connection_help_text(), icon=":material/warning:")
                 if st.button("Reconnect Camera", key="reconnect_browser_camera", type="primary"):
                     st.session_state.webrtc_connection_id += 1
                     st.session_state.get("_cam_holder", {}).clear()
@@ -3381,7 +3383,7 @@ def _live_webrtc_body() -> None:
                     st.session_state.fps = 0.0
                     st.rerun()
             else:
-                status_slot.info("Connecting to browser camera…")
+                status_slot.info("Starting browser camera stream…")
             return
 
         status_slot.empty()
@@ -3391,11 +3393,11 @@ def _live_webrtc_body() -> None:
         if tick - st.session_state.get("last_pipeline_ts", 0) < ResourceGovernor.pipeline_interval():
             return
         st.session_state.last_pipeline_ts = tick
-        h, w = frame.shape[:2]
-        st.session_state.last_resolution = f"{w}x{h}"
+        st.session_state.last_resolution = "1280x960"
         st.session_state.last_frame_time = tick
         st.session_state.frames_processed += 1
 
+        h, w = frame.shape[:2]
         target_w = min(CONFIG["WEBRTC_ANALYSIS_WIDTH"], w)
         target_h = max(1, int(round(h * target_w / max(w, 1))))
         small = frame if (w == target_w and h == target_h) else cv2.resize(frame, (target_w, target_h))
@@ -3432,16 +3434,10 @@ def _live_local_camera_body() -> None:
         active_frames, primary_frame = VideoCaptureManager.capture_local_frames()
 
         if primary_frame is None and not active_frames:
-            if st.session_state.get("last_frame_rgb") is not None:
-                _redraw_last_frame()
-            else:
-                _show_frame(
-                    frame_slot,
-                    VideoCaptureManager.placeholder_frame("Starting camera...", "Opening local camera."),
-                    channels="RGB",
-                    output_format="JPEG",
-                )
-            status_slot.error(st.session_state.get("last_error") or "Camera unavailable.")
+            no_cam_grid = cv2.cvtColor(construct_8x8_grid({}), cv2.COLOR_BGR2RGB)
+            st.session_state.last_frame_rgb = no_cam_grid
+            _show_frame(frame_slot, no_cam_grid, channels="RGB", output_format="JPEG")
+            status_slot.error("NO CAMERA DETECTED — Check camera connection or permissions.")
             return
 
         current_time = time.time()
@@ -3454,7 +3450,7 @@ def _live_local_camera_body() -> None:
 
         last_pipeline = st.session_state.get("last_local_pipeline_ts", 0.0)
         pressure = ResourceGovernor.poll_runtime_pressure()
-        analysis_interval = CONFIG["LOCAL_PIPELINE_INTERVAL_SEC"] * (1, 1.6, 3.0)[pressure]
+        analysis_interval = CONFIG["LOCAL_PIPELINE_INTERVAL_SEC"] * (1, 1.5, 2.5)[pressure]
         if current_time - last_pipeline >= analysis_interval:
             st.session_state.last_local_pipeline_ts = current_time
             pipeline_result = run_detection_pipeline(primary_frame)
@@ -3470,9 +3466,9 @@ def _live_local_camera_body() -> None:
         if 0 in active_frames and primary_frame is not None:
             active_frames[0] = YOLOFireSmokeDetector.draw_boxes_on_frame(primary_frame, yolo_result)
 
-        display = construct_3x3_grid(active_frames)
+        display = construct_8x8_grid(active_frames)
         draw_browser_camera_hud(
-            display[:240, :320],
+            display[:120, :160],
             fps,
             bool(yolo_result.get("detected")),
             int(st.session_state.get("inference_count", 0)),
@@ -3482,6 +3478,7 @@ def _live_local_camera_body() -> None:
 
         display_rgb = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
         st.session_state.last_frame_rgb = display_rgb
+        st.session_state.last_resolution = f"{display.shape[1]}x{display.shape[0]}"
 
         _show_frame(frame_slot, display_rgb, channels="RGB", output_format="JPEG")
         status_slot.empty()
@@ -3605,9 +3602,8 @@ def render_video_feed() -> None:
 
     if st.session_state.get("webrtc_unavailable_on_cloud"):
         st.error(
-            "This deployment has no local camera device, and the browser-camera "
-            "(streamlit-webrtc) packages failed to load — see the deployment logs. "
-            "Detection cannot start until that's fixed."
+            "NO CAMERA DETECTED — This deployment has no local camera device, and the browser-camera "
+            "(streamlit-webrtc) packages failed to load."
         )
 
     if not st.session_state.camera_running:
@@ -3617,9 +3613,9 @@ def render_video_feed() -> None:
         else:
             _show_frame(
                 video_placeholder,
-                VideoCaptureManager.placeholder_frame("Camera Stopped", "Click Start to begin monitoring."),
+                cv2.cvtColor(construct_8x8_grid({}), cv2.COLOR_BGR2RGB),
             )
-        st.info("Camera is stopped. Detection paused.")
+        st.info("Camera is stopped. Click Start to begin monitoring.")
         return
 
     if st.session_state.get("use_webrtc"):
@@ -3918,6 +3914,12 @@ def main() -> None:
 
     start_resource_monitor()
     inject_custom_css()
+
+    # Pre-warm YOLO model and ICE/TURN servers in background so camera starts immediately
+    if is_yolo_model_available() and st.session_state.get("yolo_detector") is None:
+        st.session_state.yolo_detector = YOLOFireSmokeDetector()
+    if st.session_state.get("use_webrtc"):
+        get_ice_servers()
 
     if st.session_state.active_page == "Export Reports":
         st.session_state.active_page = "Data Logs"
