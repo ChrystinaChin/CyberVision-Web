@@ -3149,6 +3149,7 @@ def _render_resource_metrics_body() -> None:
     if throttle_level >= 2:
         st.error(
             f"STRONG THROTTLING ACTIVE "
+            f"                          "
             f"CPU {metrics['cpu']:.2f}% | RAM {metrics['ram']:.2f}%. "
             "Camera sampling and AI inference are reduced.",
             icon=":material/speed:",
