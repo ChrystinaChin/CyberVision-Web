@@ -12,7 +12,6 @@ import threading
 import time
 import uuid
 import wave
-import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -631,6 +630,8 @@ def inject_custom_css() -> None:
             background: {panel};
             border-radius: 16px;
             padding: 0.65rem 0.75rem;
+            min-height: 88px;
+            height: 100%;
             box-shadow: {shadow};
         }}
 
@@ -3205,7 +3206,7 @@ def _render_live_stats_body() -> None:
             else st.session_state.frames_processed
         )
         r2c1.metric("Frames", int(frames))
-        r2c2.metric("Hazards", hazards, f"of {total}")
+        r2c2.metric("Hazards", hazards, help=f"{total} total logged events")
 
 
 def render_live_stats_panel() -> None:
@@ -3668,7 +3669,7 @@ def render_cloud_diagnostics() -> None:
 
 
 # =============================================================================
-# DATA LOGS (includes Export Reports & Local Backup Package)
+# DATA LOGS (Export Reports & Saved Hazard History)
 # =============================================================================
 def _build_forensic_display_df() -> Optional[pd.DataFrame]:
     if not st.session_state.alert_history:
@@ -3699,23 +3700,6 @@ def _build_forensic_display_df() -> Optional[pd.DataFrame]:
     display_df["confidence"] = (display_df["confidence"] * 100).round(1).astype(str) + "%"
     display_df = display_df.drop(columns=["latency"])
     return display_df
-
-
-def _build_local_backup_zip() -> Optional[bytes]:
-    buf = io.BytesIO()
-    has_files = False
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        if os.path.isfile(CONFIG["DB_FILE"]):
-            zf.write(CONFIG["DB_FILE"], arcname="cybervision_buffer.db")
-            has_files = True
-        archive_dir = CONFIG["LOCAL_ARCHIVE_DIR"]
-        if os.path.isdir(archive_dir):
-            for fname in sorted(os.listdir(archive_dir)):
-                fpath = os.path.join(archive_dir, fname)
-                if os.path.isfile(fpath):
-                    zf.write(fpath, arcname=os.path.join("local_hazard_backups", fname))
-                    has_files = True
-    return buf.getvalue() if has_files else None
 
 
 def render_data_logs_page() -> None:
@@ -3770,26 +3754,13 @@ def render_data_logs_page() -> None:
 
     render_cloud_diagnostics()
 
-    st.markdown("#### Saved Local Backup (SQLite & Captured Evidence)")
+    st.markdown("#### Saved Hazard History")
     try:
         saved_df = read_local_hazard_history()
         if not saved_df.empty:
             st.dataframe(saved_df, use_container_width=True, hide_index=True)
         else:
             st.info("No hazard events saved in local SQLite yet.")
-
-        zip_bytes = _build_local_backup_zip()
-        if zip_bytes:
-            st.download_button(
-                "Download Local Backup Package (.zip — SQLite DB + Images + JSON)",
-                icon=":material/folder_zip:",
-                data=zip_bytes,
-                file_name=f"cybervision_local_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
-                mime="application/zip",
-                key="download_local_zip_btn",
-            )
-        else:
-            st.caption("A local backup will be available after the database or captured evidence is created.")
     except Exception as exc:
         st.error(f"Could not read local hazard history: {type(exc).__name__}: {exc}")
 
