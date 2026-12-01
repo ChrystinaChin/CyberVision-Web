@@ -22,17 +22,6 @@
 
 
 
-
-
-
-
-
-
-
-
-
-
-
     if not metrics_df.empty:
         metrics_df = metrics_df.set_index("time")
         with c1:
