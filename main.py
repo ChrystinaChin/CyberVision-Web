@@ -1114,8 +1114,18 @@ class SystemMonitor:
         with RESOURCE_LOAD_LOCK:
             cpu = float(RESOURCE_LOAD["cpu"])
             ram = float(RESOURCE_LOAD["ram"])
-        metrics = {"time": datetime.now().strftime("%H:%M:%S"), "cpu": cpu, "ram": ram}
+        # Re-evaluate the governor using the exact values shown in the dashboard.
+        # This makes the visible CPU/RAM readings an authoritative trigger too,
+        # rather than relying only on the background sampler's timing.
+        level = ResourceGovernor._publish_pressure(cpu, ram, time.monotonic())
+        metrics = {
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "cpu": cpu,
+            "ram": ram,
+            "throttle_level": level,
+        }
         try:
+            st.session_state.resource_throttle_level = level
             st.session_state.metrics_history.append(metrics)
         except Exception:
             pass
@@ -3134,6 +3144,22 @@ def _render_resource_metrics_body() -> None:
     with m2:
         with st.container(key=f"ram_metric_{ram_class}"):
             st.metric("RAM", f"{metrics['ram']:.2f}%", ram_delta)
+
+    throttle_level = int(metrics.get("throttle_level", ResourceGovernor.level()))
+    if throttle_level >= 2:
+        st.error(
+            f"STRONG THROTTLING ACTIVE — CPU {metrics['cpu']:.2f}% / "
+            f"RAM {metrics['ram']:.2f}% (either resource reached 85%). "
+            "Camera sampling and AI inference are reduced.",
+            icon=":material/speed:",
+        )
+    elif throttle_level == 1:
+        st.warning(
+            "Resource throttling active — increased CPU/RAM usage detected.",
+            icon=":material/speed:",
+        )
+    else:
+        st.caption("Adaptive throttling: normal operation (Level 0)")
 
     if st.session_state.latency_history:
         avg_latency = sum(st.session_state.latency_history) / len(st.session_state.latency_history)
