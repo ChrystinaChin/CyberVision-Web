@@ -1133,7 +1133,9 @@ class ResourceGovernor:
     ) -> int:
         cpu = max(0.0, min(100.0, float(cpu)))
         ram = max(0.0, min(100.0, float(ram)))
-        requested = 2 if cpu >= 90.0 or ram >= 90.0 else (1 if cpu >= 75.0 or ram >= 80.0 else 0)
+        # Enter the strongest throttle tier as soon as either resource reaches 85%.
+        # CPU and RAM are evaluated independently; either one can trigger throttling.
+        requested = 2 if (cpu >= 85.0 or ram >= 85.0) else (1 if (cpu >= 75.0 or ram >= 80.0) else 0)
         with RESOURCE_LOAD_LOCK:
             previous = int(RESOURCE_LOAD["level"])
             if requested >= previous:
