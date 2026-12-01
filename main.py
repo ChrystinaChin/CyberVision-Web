@@ -12,7 +12,6 @@ import threading
 import time
 import uuid
 import wave
-import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -90,33 +89,35 @@ except Exception:
 
 
 # =============================================================================
-# CONFIGURATION
+# CONFIGURATION (TUNED FOR FASTER STARTUP & HIGHER SENSITIVITY)
 # =============================================================================
 CONFIG: Dict[str, Any] = {
     "APP_TITLE": "CyberVision",
     "APP_SUBTITLE": "Edge Fire & Smoke AI",
     "VLM_MODEL": "moondream",
     "YOLO_MODEL_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "YOLO_dataset.pt"),
-    "YOLO_CONFIDENCE": 0.12,
-    "YOLO_FIRE_CONFIDENCE": 0.18,
-    "YOLO_SMOKE_CONFIDENCE": 0.18,
-    "VISUAL_SMOKE_MIN_RATIO": 0.015,
-    "VISUAL_SMOKE_MOTION_MIN_RATIO": 0.001,
-    "YOLO_IMAGE_SIZE": 384,
-    "YOLO_CPU_THREADS": 1,
-    "YOLO_EVERY_N_FRAMES": 2,
-    "WEBRTC_YOLO_MIN_INTERVAL_SEC": 1.5,
-    "WEBRTC_YOLO_RESULT_TTL_SEC": 3.0,
-    "WEBRTC_TICK_SEC": 0.35,
-    "WEBRTC_SAMPLE_INTERVAL_SEC": 0.35,
-    "WEBRTC_ANALYSIS_WIDTH": 320,
+    # Increased fire & smoke sensitivity
+    "YOLO_CONFIDENCE": 0.08,
+    "YOLO_FIRE_CONFIDENCE": 0.12,
+    "YOLO_SMOKE_CONFIDENCE": 0.12,
+    "VISUAL_SMOKE_MIN_RATIO": 0.008,
+    "VISUAL_SMOKE_MOTION_MIN_RATIO": 0.0005,
+    "YOLO_IMAGE_SIZE": 416,
+    "YOLO_CPU_THREADS": 2,
+    "YOLO_EVERY_N_FRAMES": 1,
+    # Faster WebRTC & local sampling for lower startup/detection delay
+    "WEBRTC_YOLO_MIN_INTERVAL_SEC": 0.8,
+    "WEBRTC_YOLO_RESULT_TTL_SEC": 2.5,
+    "WEBRTC_TICK_SEC": 0.20,
+    "WEBRTC_SAMPLE_INTERVAL_SEC": 0.20,
+    "WEBRTC_ANALYSIS_WIDTH": 416,
     "SNAPSHOT_ANALYSIS_WIDTH": 640,
     "WEBRTC_FRAME_MAX_AGE_SEC": 5.0,
     "CAMERA_CONNECT_HINT_SEC": 6.0,
     "WEBRTC_STALL_WARNING_SEC": 8.0,
     "WEBRTC_AUTO_RECONNECT_AFTER_SEC": 20.0,
-    "LOCAL_PIPELINE_INTERVAL_SEC": 0.45,
-    "BUSY_FLAG_TIMEOUT_SEC": 6.0,
+    "LOCAL_PIPELINE_INTERVAL_SEC": 0.25,
+    "BUSY_FLAG_TIMEOUT_SEC": 4.0,
     "YARA_RULE_PATH": os.path.join(os.path.dirname(os.path.abspath(__file__)), "yara.yar"),
     "DB_FILE": "cybervision_buffer.db",
     "PENDING_UPLOADS_DIR": os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending_cloud_uploads"),
@@ -125,9 +126,9 @@ CONFIG: Dict[str, Any] = {
     "CAMERA_SOURCES": [0, 1],
     "FRAME_WIDTH": 640,
     "FRAME_HEIGHT": 360,
-    "JPEG_QUALITY": 65,
-    "ANALYZE_EVERY_N_FRAMES": 8,
-    "VISUAL_DETECT_EVERY_N_FRAMES": 2,
+    "JPEG_QUALITY": 70,
+    "ANALYZE_EVERY_N_FRAMES": 6,
+    "VISUAL_DETECT_EVERY_N_FRAMES": 1,
     "INFERENCE_TIMEOUT": 2.0,
     "HISTORY_MAX_LEN": 50,
     "CLOUD_UPLOAD_MIN_INTERVAL_SEC": 3.0,
@@ -508,9 +509,16 @@ def inject_custom_css() -> None:
     st.markdown(
         f"""
         <style>
+        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+
         html, body, [class*="css"], .stApp, button, input, select, textarea,
-        [data-testid="stMetricValue"], [data-testid="stMetricLabel"] {{
-            font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+        [data-testid="stMetricLabel"] {{
+            font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+        }}
+
+        [data-testid="stMetricValue"], .video-status-bar b, .status-pill-live {{
+            font-family: "JetBrains Mono", "Plus Jakarta Sans", monospace !important;
+            letter-spacing: -0.02em;
         }}
 
         .stApp {{
@@ -540,7 +548,7 @@ def inject_custom_css() -> None:
 
         .hero-title {{
             font-size: 1.85rem;
-            font-weight: 900;
+            font-weight: 800;
             letter-spacing: -0.02em;
             color: {accent_dark};
             margin: 0;
@@ -552,20 +560,12 @@ def inject_custom_css() -> None:
             font-size: 0.96rem;
         }}
 
-        .card {{
+        .card, .status-box {{
             background: {panel};
             border-radius: 18px;
             padding: 1rem 1.1rem;
             box-shadow: {shadow};
             margin-bottom: 0.8rem;
-        }}
-
-        .status-box {{
-            background: {panel};
-            border-radius: 18px;
-            padding: 1rem 1.15rem;
-            box-shadow: {shadow};
-            margin-bottom: 0.9rem;
         }}
 
         .badge {{
@@ -600,7 +600,7 @@ def inject_custom_css() -> None:
 
         .toast-title {{
             font-size: 1.18rem;
-            font-weight: 900;
+            font-weight: 800;
             letter-spacing: 0.04em;
             margin-bottom: 8px;
             text-transform: uppercase;
@@ -622,14 +622,8 @@ def inject_custom_css() -> None:
         }}
 
         @keyframes pulseAlert {{
-            from {{
-                transform: scale(1);
-                box-shadow: 0 18px 40px rgba(220, 38, 38, 0.45);
-            }}
-            to {{
-                transform: scale(1.015);
-                box-shadow: 0 24px 55px rgba(220, 38, 38, 0.72);
-            }}
+            from {{ transform: scale(1); box-shadow: 0 18px 40px rgba(220, 38, 38, 0.45); }}
+            to {{ transform: scale(1.015); box-shadow: 0 24px 55px rgba(220, 38, 38, 0.72); }}
         }}
 
         [data-testid="stMetric"] {{
@@ -652,6 +646,7 @@ def inject_custom_css() -> None:
             transform: translateY(-1px);
         }}
 
+        /* Sidebar & Pinned Bottom-Left Google Account Card */
         section[data-testid="stSidebar"] {{
             background: {panel_warm};
             border-right: none !important;
@@ -660,31 +655,25 @@ def inject_custom_css() -> None:
 
         section[data-testid="stSidebar"] > div:first-child {{
             padding-top: 1.2rem;
-            padding-bottom: 1rem;
+            padding-bottom: 7.5rem;
             padding-left: 1rem;
             padding-right: 1rem;
         }}
 
-        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{
-            display: flex !important;
-            flex-direction: column !important;
-            min-height: calc(100vh - 2.4rem) !important;
-        }}
-
-        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] > div,
-        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] > div > div {{
-            flex: 1 1 auto !important;
-            display: flex !important;
-            flex-direction: column !important;
-        }}
-
         .st-key-sidebar_bottom_block {{
-            margin-top: auto !important;
-            position: sticky !important;
+            position: fixed !important;
             bottom: 0 !important;
+            left: 0 !important;
+            width: 15.2rem !important;
+            max-width: 100% !important;
             background: {panel_warm} !important;
-            padding-top: 0.3rem;
-            z-index: 5;
+            padding: 0.35rem 1rem 0.95rem 1rem !important;
+            z-index: 9999 !important;
+            box-sizing: border-box !important;
+        }}
+
+        section[data-testid="stSidebar"][aria-expanded="false"] .st-key-sidebar_bottom_block {{
+            display: none !important;
         }}
 
         .brand-block {{
@@ -700,7 +689,7 @@ def inject_custom_css() -> None:
         }}
 
         .brand-name {{
-            font-weight: 900;
+            font-weight: 800;
             font-size: 1.15rem;
             letter-spacing: -0.02em;
             color: {accent_dark};
@@ -763,7 +752,7 @@ def inject_custom_css() -> None:
         .sidebar-footer-divider {{
             height: 1px;
             background: rgba(249,115,22,0.18);
-            margin: 1.2rem 0 0.9rem 0;
+            margin: 0.6rem 0 0.75rem 0;
         }}
 
         .st-key-cpu_metric_normal [data-testid="stMetricDelta"],
@@ -857,7 +846,7 @@ def inject_custom_css() -> None:
             border-radius: 14px;
             background: rgba(249,115,22,0.08);
             border: none;
-            margin-bottom: 0.5rem;
+            margin-bottom: 0.45rem;
         }}
 
         .profile-avatar {{
@@ -909,7 +898,7 @@ def inject_custom_css() -> None:
         }}
 
         .dash-header-title {{
-            font-weight: 900;
+            font-weight: 800;
             font-size: 1.35rem;
             letter-spacing: -0.02em;
             color: {text};
@@ -941,18 +930,14 @@ def inject_custom_css() -> None:
             border-radius: 50%;
         }}
 
-        [data-testid="stVerticalBlockBorderWrapper"] {{
+        [data-testid="stVerticalBlockBorderWrapper"],
+        [data-testid="stExpander"],
+        [data-testid="stExpander"] details {{
             background: transparent !important;
             border: none !important;
             outline: none !important;
             border-radius: 0 !important;
             box-shadow: none !important;
-        }}
-
-        [data-testid="stExpander"],
-        [data-testid="stExpander"] details {{
-            border: none !important;
-            outline: none !important;
         }}
 
         .stats-panel-title {{
@@ -992,8 +977,6 @@ def inject_custom_css() -> None:
         """,
         unsafe_allow_html=True,
     )
-
-
 # =============================================================================
 # AUDIO & NOTIFICATION DISPATCHER
 # =============================================================================
@@ -1401,33 +1384,18 @@ def draw_browser_camera_hud(
         (f"INF: {inference_count} | STATUS: {severity}", color),
     )
 
-    step_y = 14 if w < 220 else 22
-    start_y = 13 if w < 220 else 19
+    step_y = 22
+    start_y = 22
     for row, (message, text_color) in enumerate(lines):
-        x, y = 6, start_y + row * step_y
+        x, y = 10, start_y + row * step_y
         if y >= h:
             break
-        if w < 220:
-            font_scale = 0.27 if row > 0 else 0.30
-            thickness = 1
-        elif w < 320:
-            font_scale = 0.36
-            thickness = 1
-        else:
-            font_scale = 0.42 if row == 0 else 0.50
-            thickness = 1 if row == 0 else 2
-        cv2.putText(
-            frame_bgr,
-            message,
-            (x, y),
-            font,
-            font_scale,
-            text_color,
-            thickness,
-            cv2.LINE_8 if row == 0 else cv2.LINE_AA,
-        )
+        font_scale = 0.48 if row == 0 else 0.50
+        thickness = 1 if row == 0 else 2
+        # Subtle dark outline for readability over bright camera backgrounds
+        cv2.putText(frame_bgr, message, (x, y), font, font_scale, (0, 0, 0), thickness + 2, cv2.LINE_AA)
+        cv2.putText(frame_bgr, message, (x, y), font, font_scale, text_color, thickness, cv2.LINE_AA)
     return frame_bgr
-
 
 # =============================================================================
 # BROWSER CAMERA (WEBRTC)
@@ -1945,16 +1913,17 @@ def get_camera_caps() -> Dict[int, cv2.VideoCapture]:
             cap.release()
             cap = cv2.VideoCapture(src)
         if cap.isOpened():
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_FPS, 30)
+            cap.grab()  # Prime first hardware frame immediately
             return idx, cap
         cap.release()
         return idx, None
 
     with ThreadPoolExecutor(max_workers=len(CONFIG["CAMERA_SOURCES"])) as executor:
-        results = executor.map(_init_cam, enumerate(CONFIG["CAMERA_SOURCES"]))
-        for idx, cap in results:
+        for idx, cap in executor.map(_init_cam, enumerate(CONFIG["CAMERA_SOURCES"])):
             if cap is not None:
                 caps[idx] = cap
     return caps
@@ -1998,12 +1967,12 @@ def get_cached_blank_tile(width: int, height: int, label: str) -> np.ndarray:
     return tile.copy()
 
 
-def construct_8x8_grid(active_frames: Dict[int, np.ndarray], tile_w: int = 160, tile_h: int = 120) -> np.ndarray:
+def construct_3x3_grid(active_frames: Dict[int, np.ndarray], tile_w: int = 320, tile_h: int = 240) -> np.ndarray:
     rows = []
-    for r in range(8):
+    for r in range(3):
         row_tiles = []
-        for c in range(8):
-            idx = r * 8 + c
+        for c in range(3):
+            idx = r * 3 + c
             cam_key = f"CAM_{idx + 1:02d}"
             if idx in active_frames and active_frames[idx] is not None:
                 tile = cv2.resize(active_frames[idx], (tile_w, tile_h))
@@ -2011,13 +1980,14 @@ def construct_8x8_grid(active_frames: Dict[int, np.ndarray], tile_w: int = 160, 
                     cv2.putText(
                         tile,
                         f"{cam_key} [LIVE]",
-                        (6, 15),
+                        (10, 22),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.32,
+                        0.48,
                         (0, 255, 0),
                         1,
+                        cv2.LINE_AA,
                     )
-                cv2.rectangle(tile, (0, 0), (tile_w - 1, tile_h - 1), (0, 255, 0), 1)
+                cv2.rectangle(tile, (0, 0), (tile_w - 1, tile_h - 1), (0, 255, 0), 2)
             else:
                 tile = get_cached_blank_tile(tile_w, tile_h, f"{cam_key}: NO CAMERA DETECTED")
             row_tiles.append(tile)
@@ -2155,11 +2125,14 @@ def load_yolo_model():
         except Exception as thread_exc:
             LOG.debug("Optional torch CPU thread limit unavailable: %s", thread_exc)
         model = YOLO(model_path)
+        # Warm up model graph so first live frame has zero inference stall
+        try:
+            dummy = np.zeros((CONFIG["YOLO_IMAGE_SIZE"], CONFIG["YOLO_IMAGE_SIZE"], 3), dtype=np.uint8)
+            model(dummy, imgsz=CONFIG["YOLO_IMAGE_SIZE"], conf=CONFIG["YOLO_CONFIDENCE"], verbose=False, device="cpu")
+        except Exception:
+            pass
         state["error"] = ""
         return model
-    except Exception as exc:
-        state["error"] = f"YOLO failed to load ({type(exc).__name__}): {exc}"
-        return None
 
 
 def get_yolo_load_error() -> str:
@@ -2324,9 +2297,9 @@ class YOLOFireSmokeDetector:
             confidence = detection["confidence"]
 
             if "fire" in class_name:
-                candidate = "CRITICAL" if confidence >= 0.40 else "HIGH"
+                candidate = "CRITICAL" if confidence >= 0.28 else "HIGH"
             elif "smoke" in class_name:
-                candidate = "HIGH" if confidence >= 0.25 else "MEDIUM"
+                candidate = "HIGH" if confidence >= 0.18 else "MEDIUM"
             else:
                 continue
 
@@ -2362,9 +2335,9 @@ class VisualFireSmokeDetector:
         upper_skin = np.array([255, 173, 127], dtype=np.uint8)
         skin_mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
 
-        red_or_orange_hue = (h <= 22) | (h >= 168)
-        bright_saturated = (s >= 115) & (v >= 160)
-        rgb_dominance = (r > 155) & (r > g * 1.15) & (r > b * 1.50) & (g > 40)
+        red_or_orange_hue = (h <= 28) | (h >= 162)
+        bright_saturated = (s >= 90) & (v >= 135)
+        rgb_dominance = (r > 135) & (r > g * 1.10) & (r > b * 1.35) & (g > 30)
         non_skin = skin_mask == 0
 
         fire_pixels = red_or_orange_hue & bright_saturated & rgb_dominance & non_skin
@@ -2374,10 +2347,11 @@ class VisualFireSmokeDetector:
         fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_OPEN, kernel)
         fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_DILATE, kernel)
 
-        low_saturation = s < 75
-        mid_brightness = (v > 65) & (v < 245)
-        gray_dominance = (np.abs(r.astype(np.int16) - g.astype(np.int16)) < 32) & (
-            np.abs(g.astype(np.int16) - b.astype(np.int16)) < 32
+        low_saturation = s < 85
+        mid_brightness = (v > 55) & (v < 250)
+        gray_dominance = (np.abs(r.astype(np.int16) - g.astype(np.int16)) < 38) & (
+            np.abs(g.astype(np.int16) - b.astype(np.int16)) < 38
+        )   
         )
 
         smoke_pixels = low_saturation & mid_brightness & gray_dominance
@@ -2404,19 +2378,19 @@ class VisualFireSmokeDetector:
         largest_fire_ratio = largest_fire_area / total_pixels
         keyword = ""
 
-        if fire_ratio >= 0.025 and largest_fire_ratio >= 0.015:
+        if fire_ratio >= 0.015 and largest_fire_ratio >= 0.008:
             severity = "CRITICAL"
             keyword = "visual_fire_critical"
-        elif fire_ratio >= 0.008 and largest_fire_ratio >= 0.005:
+        elif fire_ratio >= 0.004 and largest_fire_ratio >= 0.002:
             severity = "HIGH"
             keyword = "visual_fire_high"
-        elif fire_ratio >= 0.002:
+        elif fire_ratio >= 0.001:
             severity = "MEDIUM"
             keyword = "visual_fire_medium"
-        elif smoke_ratio >= 0.12:
+        elif smoke_ratio >= 0.075:
             severity = "CRITICAL"
             keyword = "visual_smoke_critical"
-        elif smoke_ratio >= 0.045:
+        elif smoke_ratio >= 0.025:
             severity = "HIGH"
             keyword = "visual_smoke_high"
         elif smoke_ratio >= CONFIG["VISUAL_SMOKE_MIN_RATIO"]:
@@ -3658,10 +3632,9 @@ def render_cloud_diagnostics() -> None:
             status = dict(CLOUD_STATUS)
         gcs, _ = get_cloud_runtime_clients()
 
-        c1, c2, c3 = st.columns(3)
+        c1, c2 = st.columns(2)
         c1.metric("GCS Client", "Connected" if gcs else "Unavailable")
-        c2.metric("Target Bucket", get_cloud_bucket_name())
-        c3.metric("Pending Queue", f"{events} events / {images} imgs")
+        c2.metric("Pending Queue", f"{events} events / {images} imgs")
 
         err = status.get("storage_error") or status.get("last_error")
         if err:
@@ -3690,58 +3663,44 @@ def render_cloud_diagnostics() -> None:
             else:
                 st.error(f"{service}: {result}")
 
+def render_cloud_diagnostics() -> None:
+    with st.expander("Cloud Storage & Local Backup Diagnostics", expanded=True):
+        events, images = pending_cloud_counts()
+        with CLOUD_STATUS_LOCK:
+            status = dict(CLOUD_STATUS)
+        gcs, _ = get_cloud_runtime_clients()
 
-# =============================================================================
-# DATA LOGS (includes Export Reports & Local Backup Package)
-# =============================================================================
-def _build_forensic_display_df() -> Optional[pd.DataFrame]:
-    if not st.session_state.alert_history:
-        return None
+        c1, c2 = st.columns(2)
+        c1.metric("GCS Client", "Connected" if gcs else "Unavailable")
+        c2.metric("Pending Queue", f"{events} events / {images} imgs")
 
-    df = pd.DataFrame(list(st.session_state.alert_history))
+        err = status.get("storage_error") or status.get("last_error")
+        if err:
+            st.error(f"Cloud Sync Error: {str(err)[:600]}")
+        if status.get("last_sync_at"):
+            st.success(f"Last Cloud Sync: {status['last_sync_at']}")
+        elif status.get("storage_success") or status.get("last_success"):
+            st.success(f"Last Cloud Sync: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
-    display_cols = [
-        "timestamp",
-        "severity",
-        "matched_source",
-        "matched_keyword",
-        "yara_severity",
-        "visual_severity",
-        "confidence",
-        "latency",
-        "fire_ratio",
-        "smoke_ratio",
-        "success",
-        "description",
-        "yolo_detected",
-        "yolo_classes",
-        "yolo_confidence",
-    ]
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button("Test Cloud Storage Connection", key="test_cloud_write_btn", use_container_width=True):
+                with st.spinner("Testing Google Cloud Storage write access..."):
+                    st.session_state["cloud_probe_result"] = cloud_write_self_test()
+        with b2:
+            if st.button("Sync Pending Queue Now", key="force_sync_now_btn", use_container_width=True):
+                with st.spinner("Uploading pending events and images to GCS..."):
+                    configure_cloud_from_secrets()
+                    get_gcp_clients()
+                    sync_cloud_once()
+                st.rerun()
 
-    display_df = df[display_cols].copy()
-    display_df["latency_ms"] = (display_df["latency"] * 1000).round(1)
-    display_df["confidence"] = (display_df["confidence"] * 100).round(1).astype(str) + "%"
-    display_df = display_df.drop(columns=["latency"])
-    return display_df
-
-
-def _build_local_backup_zip() -> Optional[bytes]:
-    buf = io.BytesIO()
-    has_files = False
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        if os.path.isfile(CONFIG["DB_FILE"]):
-            zf.write(CONFIG["DB_FILE"], arcname="cybervision_buffer.db")
-            has_files = True
-        archive_dir = CONFIG["LOCAL_ARCHIVE_DIR"]
-        if os.path.isdir(archive_dir):
-            for fname in sorted(os.listdir(archive_dir)):
-                fpath = os.path.join(archive_dir, fname)
-                if os.path.isfile(fpath):
-                    zf.write(fpath, arcname=os.path.join("local_hazard_backups", fname))
-                    has_files = True
-    return buf.getvalue() if has_files else None
-
-
+        for service, result in st.session_state.get("cloud_probe_result", {}).items():
+            if "succeeded" in result:
+                st.success(f"{service}: {result}")
+            else:
+                st.error(f"{service}: {result}")
+                
 def render_data_logs_page() -> None:
     display_df = _build_forensic_display_df()
 
@@ -3749,7 +3708,7 @@ def render_data_logs_page() -> None:
     with header_col:
         st.markdown("### Data Logs")
         st.markdown(
-            "<p class='muted'>Your Data Management Center.</p>",
+            "<p class='muted'>Full forensic event history, local SQLite backup, and Google Cloud Storage sync.</p>",
             unsafe_allow_html=True,
         )
 
@@ -3799,16 +3758,6 @@ def render_data_logs_page() -> None:
         saved_df = read_local_hazard_history()
         if not saved_df.empty:
             st.dataframe(saved_df, use_container_width=True, hide_index=True)
-            zip_bytes = _build_local_backup_zip()
-            if zip_bytes:
-                st.download_button(
-                    "Download Local Backup Package (.zip — SQLite DB + Images + JSON)",
-                    icon=":material/folder_zip:",
-                    data=zip_bytes,
-                    file_name=f"cybervision_local_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
-                    mime="application/zip",
-                    key="download_local_zip_btn",
-                )
         else:
             st.info("No hazard events saved in local SQLite yet.")
     except Exception as exc:
