@@ -99,9 +99,9 @@ CONFIG: Dict[str, Any] = {
     # Increased fire & smoke sensitivity
     "YOLO_CONFIDENCE": 0.08,
     "YOLO_FIRE_CONFIDENCE": 0.12,
-    "YOLO_SMOKE_CONFIDENCE": 0.12,
-    "VISUAL_SMOKE_MIN_RATIO": 0.008,
-    "VISUAL_SMOKE_MOTION_MIN_RATIO": 0.0005,
+    "YOLO_SMOKE_CONFIDENCE": 0.35,
+    "VISUAL_SMOKE_MIN_RATIO": 0.025,
+    "VISUAL_SMOKE_MOTION_MIN_RATIO": 0.0015,
     "YOLO_IMAGE_SIZE": 416,
     "YOLO_CPU_THREADS": 2,
     "YOLO_EVERY_N_FRAMES": 1,
@@ -1218,15 +1218,15 @@ class ResourceGovernor:
 
     @staticmethod
     def yolo_interval() -> float:
-        return (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 3.5, 6.0)[ResourceGovernor.level()]
+        return (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 3.5, 1.0e9)[ResourceGovernor.level()]
 
     @staticmethod
     def pipeline_interval() -> float:
-        return (0.5, 1.5, 2.5)[ResourceGovernor.level()]
+        return (0.5, 1.5, 5.0)[ResourceGovernor.level()]
 
     @staticmethod
     def sample_interval() -> float:
-        return (CONFIG["WEBRTC_SAMPLE_INTERVAL_SEC"], 0.75, 1.1)[ResourceGovernor.level()]
+        return (CONFIG["WEBRTC_SAMPLE_INTERVAL_SEC"], 0.75, 1.5)[ResourceGovernor.level()]
 
     @staticmethod
     def yolo_result_ttl() -> float:
@@ -1494,7 +1494,8 @@ if WEBRTC_AVAILABLE:
                     self._latest_frame = sample
                     self._last_sample_ts = now
                     if (
-                        self._detector is not None
+                        throttle_level < 2
+                        and self._detector is not None
                         and self._detector.available
                         and not self._yolo_busy
                         and now - self._last_yolo_start >= ResourceGovernor.yolo_interval()
@@ -2370,7 +2371,14 @@ class VisualFireSmokeDetector:
             np.abs(g.astype(np.int16) - b.astype(np.int16)) < 32
         )
 
-        smoke_pixels = low_saturation & mid_brightness & gray_dominance
+        # Require soft spatial texture as well as a grey appearance. This
+        # rejects flat walls, blank backgrounds and large uniform grey objects.
+        gray_float = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        local_mean = cv2.GaussianBlur(gray_float, (9, 9), 0)
+        local_sq_mean = cv2.GaussianBlur(gray_float * gray_float, (9, 9), 0)
+        local_std = np.sqrt(np.maximum(local_sq_mean - local_mean * local_mean, 0.0))
+        smoke_texture = local_std >= 2.5
+        smoke_pixels = low_saturation & mid_brightness & gray_dominance & smoke_texture
         smoke_mask = smoke_pixels.astype(np.uint8) * 255
         smoke_motion_ratio = 0.0
         if previous_frame is not None and previous_frame.shape == frame.shape:
@@ -2403,13 +2411,22 @@ class VisualFireSmokeDetector:
         elif fire_ratio >= 0.002:
             severity = "MEDIUM"
             keyword = "visual_fire_medium"
-        elif smoke_ratio >= 0.12:
+        # Grey/low-saturation surfaces are common in ordinary scenes. A smoke
+        # candidate must occupy a meaningful area AND show temporal movement.
+        # A first frame (no previous frame) therefore cannot trigger smoke.
+        smoke_motion_fraction = smoke_motion_ratio / max(smoke_ratio, 1e-6)
+        smoke_motion_ok = (
+            previous_frame is not None
+            and smoke_motion_ratio >= CONFIG["VISUAL_SMOKE_MOTION_MIN_RATIO"]
+            and 0.01 <= smoke_motion_fraction <= 0.75
+        )
+        if smoke_motion_ok and smoke_ratio >= 0.20:
             severity = "CRITICAL"
             keyword = "visual_smoke_critical"
-        elif smoke_ratio >= 0.045:
+        elif smoke_motion_ok and smoke_ratio >= 0.08:
             severity = "HIGH"
             keyword = "visual_smoke_high"
-        elif smoke_ratio >= CONFIG["VISUAL_SMOKE_MIN_RATIO"]:
+        elif smoke_motion_ok and smoke_ratio >= CONFIG["VISUAL_SMOKE_MIN_RATIO"]:
             severity = "MEDIUM"
             keyword = "visual_smoke_medium"
         else:
@@ -2751,7 +2768,17 @@ def resolve_hazard(
     if visual_sev != "NORMAL":
         is_fire = "fire" in visual_type
         is_smoke = "smoke" in visual_type
-        confirmed = snapshot or (fire_streak >= 1 if is_fire else smoke_streak >= 1)
+        if is_fire:
+            confirmed = snapshot or fire_streak >= 2
+        elif is_smoke:
+            confirmed = (
+                not snapshot
+                and smoke_streak >= 3
+                and float(verdict.get("smoke_motion_ratio", 0.0))
+                >= CONFIG["VISUAL_SMOKE_MOTION_MIN_RATIO"]
+            )
+        else:
+            confirmed = False
         if confirmed and (is_fire or is_smoke):
             return (
                 visual_sev,
@@ -2800,6 +2827,43 @@ def run_detection_pipeline(
         }
 
     ResourceGovernor.check_resource_pressure()
+    if ResourceGovernor.level() >= 2:
+        # Critical pressure: return a safe, non-hazard result without invoking
+        # YOLO, OpenCV fallback analysis, or VLM inference.
+        st.session_state.yolo_severity = "NORMAL"
+        st.session_state.latest_detection = None
+        st.session_state.active_hazard_toast = None
+        st.session_state.visual_smoke_streak = 0
+        st.session_state.visual_fire_streak = 0
+        play_critical_alarm(False)
+        safe_alert = {
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+            "description": "AI inference paused because CPU/RAM usage reached the critical threshold.",
+            "success": True,
+            "latency": 0.0,
+            "verified": False,
+            "yolo_detected": False,
+            "yolo_classes": "",
+            "yolo_confidence": 0.0,
+            "severity": "NORMAL",
+            "hazard_type": "",
+            "is_hazard": False,
+            "confidence": 0.0,
+            "matched_keyword": "throttled",
+            "matched_source": "RESOURCE_GOVERNOR",
+            "yara_severity": "NORMAL",
+            "visual_severity": "NORMAL",
+            "fire_ratio": 0.0,
+            "smoke_ratio": 0.0,
+            "smoke_motion_ratio": 0.0,
+            "yara_available": YARA_AVAILABLE,
+        }
+        return {
+            "annotated_frame": frame,
+            "yolo": dict(EMPTY_YOLO_RESULT),
+            "alert": safe_alert,
+        }
+
     start_time = time.time()
 
     VLMInference.drain_worker_queue()
@@ -3150,7 +3214,7 @@ def _render_resource_metrics_body() -> None:
         st.error(
             f"STRONG THROTTLING ACTIVE\n"
             f"CPU {metrics['cpu']:.2f}% | RAM {metrics['ram']:.2f}%.\n"
-            "Camera sampling and AI inference are reduced.",
+            "AI inference is PAUSED; camera preview remains available.",
             icon=":material/speed:",
         )
     elif throttle_level == 1:
@@ -3456,18 +3520,31 @@ def _live_local_camera_body() -> None:
 
         last_pipeline = st.session_state.get("last_local_pipeline_ts", 0.0)
         pressure = ResourceGovernor.poll_runtime_pressure()
-        analysis_interval = CONFIG["LOCAL_PIPELINE_INTERVAL_SEC"] * (1, 1.5, 2.5)[pressure]
-        if current_time - last_pipeline >= analysis_interval:
-            st.session_state.last_local_pipeline_ts = current_time
-            pipeline_result = run_detection_pipeline(primary_frame)
-            yolo_result = pipeline_result.get("yolo", {})
+        if pressure >= 2:
+            # Keep the camera preview alive, but stop all AI work under critical
+            # CPU/RAM pressure. Do not reuse stale hazard boxes or detections.
+            yolo_result = dict(EMPTY_YOLO_RESULT)
+            st.session_state.yolo_severity = "NORMAL"
+            st.session_state.latest_detection = None
+            st.session_state.active_hazard_toast = None
             st.session_state.last_local_yolo_result = yolo_result
+            st.session_state.last_visual_result = None
+            st.session_state.visual_smoke_streak = 0
+            st.session_state.visual_fire_streak = 0
+            play_critical_alarm(False)
         else:
-            yolo_result = st.session_state.get("last_local_yolo_result") or dict(EMPTY_YOLO_RESULT)
-            YOLOFireSmokeDetector.drain_worker_queue()
-            if st.session_state.get("yolo_detection") is not None:
-                yolo_result = st.session_state.yolo_detection
+            analysis_interval = CONFIG["LOCAL_PIPELINE_INTERVAL_SEC"] * (1, 3.0)[pressure]
+            if current_time - last_pipeline >= analysis_interval:
+                st.session_state.last_local_pipeline_ts = current_time
+                pipeline_result = run_detection_pipeline(primary_frame)
+                yolo_result = pipeline_result.get("yolo", {})
                 st.session_state.last_local_yolo_result = yolo_result
+            else:
+                yolo_result = st.session_state.get("last_local_yolo_result") or dict(EMPTY_YOLO_RESULT)
+                YOLOFireSmokeDetector.drain_worker_queue()
+                if st.session_state.get("yolo_detection") is not None:
+                    yolo_result = st.session_state.yolo_detection
+                    st.session_state.last_local_yolo_result = yolo_result
 
         if 0 in active_frames and primary_frame is not None:
             active_frames[0] = YOLOFireSmokeDetector.draw_boxes_on_frame(primary_frame, yolo_result)
