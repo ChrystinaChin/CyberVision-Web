@@ -1178,7 +1178,7 @@ class ResourceGovernor:
                 (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 3.5, 6.0)[level],
                 (0.5, 1.5, 2.5)[level],
                 (CONFIG["YOLO_IMAGE_SIZE"], 320, 256)[level],
-                "suspended (raw pass-through)" if level == 2 else "enabled",
+                "enabled at reduced rate" if level == 2 else "enabled",
             )
         return level
 
@@ -1202,7 +1202,7 @@ class ResourceGovernor:
             cpu, ram = RESOURCE_LOAD["cpu"], RESOURCE_LOAD["ram"]
         st.session_state.last_public_notice = (
             f"Adaptive throttling L{level}: CPU={cpu:.2f}%, RAM={ram:.2f}%. "
-            "YOLO, sampling, and analysis frequency are reduced."
+            "Camera, YOLO, and YARA continue at reduced processing rates."
             if level
             else ""
         )
@@ -1218,15 +1218,23 @@ class ResourceGovernor:
 
     @staticmethod
     def yolo_interval() -> float:
-        return (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 3.5, 1.0e9)[ResourceGovernor.level()]
+        # Never disable YOLO: increase the interval as pressure rises.
+        return (CONFIG["WEBRTC_YOLO_MIN_INTERVAL_SEC"], 1.5, 3.0)[ResourceGovernor.level()]
 
     @staticmethod
     def pipeline_interval() -> float:
-        return (0.5, 1.5, 5.0)[ResourceGovernor.level()]
+        # Keep the detection pipeline (including YARA verification) running at all levels.
+        return (0.5, 1.5, 3.0)[ResourceGovernor.level()]
+
+    @staticmethod
+    def camera_refresh_interval() -> float:
+        # Slow UI refresh under pressure without stopping camera capture/analysis.
+        return (0.2, 0.4, 0.6)[ResourceGovernor.level()]
 
     @staticmethod
     def sample_interval() -> float:
-        return (CONFIG["WEBRTC_SAMPLE_INTERVAL_SEC"], 0.75, 1.5)[ResourceGovernor.level()]
+        # Continue sampling live frames at every throttle level.
+        return (CONFIG["WEBRTC_SAMPLE_INTERVAL_SEC"], 0.5, 0.8)[ResourceGovernor.level()]
 
     @staticmethod
     def yolo_result_ttl() -> float:
@@ -1494,8 +1502,7 @@ if WEBRTC_AVAILABLE:
                     self._latest_frame = sample
                     self._last_sample_ts = now
                     if (
-                        throttle_level < 2
-                        and self._detector is not None
+                        self._detector is not None
                         and self._detector.available
                         and not self._yolo_busy
                         and now - self._last_yolo_start >= ResourceGovernor.yolo_interval()
@@ -1516,9 +1523,7 @@ if WEBRTC_AVAILABLE:
                             self._yolo_busy = False
                         LOG.warning("YOLO background thread unavailable: %s", exc)
 
-            if throttle_level >= 2:
-                return frame
-
+            # Continue rendering the camera stream and HUD at every throttle level.
             try:
                 out = sample.copy() if sample is not None else frame.to_ndarray(format="bgr24")
                 if yolo and yolo.get("detections"):
@@ -2827,42 +2832,6 @@ def run_detection_pipeline(
         }
 
     ResourceGovernor.check_resource_pressure()
-    if ResourceGovernor.level() >= 2:
-        # Critical pressure: return a safe, non-hazard result without invoking
-        # YOLO, OpenCV fallback analysis, or VLM inference.
-        st.session_state.yolo_severity = "NORMAL"
-        st.session_state.latest_detection = None
-        st.session_state.active_hazard_toast = None
-        st.session_state.visual_smoke_streak = 0
-        st.session_state.visual_fire_streak = 0
-        play_critical_alarm(False)
-        safe_alert = {
-            "timestamp": datetime.now().strftime("%H:%M:%S"),
-            "description": "AI inference paused because CPU/RAM usage reached the critical threshold.",
-            "success": True,
-            "latency": 0.0,
-            "verified": False,
-            "yolo_detected": False,
-            "yolo_classes": "",
-            "yolo_confidence": 0.0,
-            "severity": "NORMAL",
-            "hazard_type": "",
-            "is_hazard": False,
-            "confidence": 0.0,
-            "matched_keyword": "throttled",
-            "matched_source": "RESOURCE_GOVERNOR",
-            "yara_severity": "NORMAL",
-            "visual_severity": "NORMAL",
-            "fire_ratio": 0.0,
-            "smoke_ratio": 0.0,
-            "smoke_motion_ratio": 0.0,
-            "yara_available": YARA_AVAILABLE,
-        }
-        return {
-            "annotated_frame": frame,
-            "yolo": dict(EMPTY_YOLO_RESULT),
-            "alert": safe_alert,
-        }
 
     start_time = time.time()
 
@@ -3359,10 +3328,13 @@ def _show_frame(slot, image, **kwargs) -> None:
 
 
 def live_camera_fragment() -> None:
+    # A 0.5 s UI cadence caps Streamlit-side capture, snapshot and render overhead.
+    # The WebRTC transport itself remains live; its processor separately pauses AI at L2.
+    refresh_interval = ResourceGovernor.camera_refresh_interval()
     if st.session_state.get("use_webrtc"):
-        st.fragment(_live_webrtc_body, run_every=CONFIG["WEBRTC_TICK_SEC"])()
+        st.fragment(_live_webrtc_body, run_every=refresh_interval)()
     else:
-        st.fragment(_live_local_camera_body, run_every=0.10)()
+        st.fragment(_live_local_camera_body, run_every=refresh_interval)()
 
 
 def _connection_help_text() -> str:
@@ -3520,31 +3492,21 @@ def _live_local_camera_body() -> None:
 
         last_pipeline = st.session_state.get("last_local_pipeline_ts", 0.0)
         pressure = ResourceGovernor.poll_runtime_pressure()
-        if pressure >= 2:
-            # Keep the camera preview alive, but stop all AI work under critical
-            # CPU/RAM pressure. Do not reuse stale hazard boxes or detections.
-            yolo_result = dict(EMPTY_YOLO_RESULT)
-            st.session_state.yolo_severity = "NORMAL"
-            st.session_state.latest_detection = None
-            st.session_state.active_hazard_toast = None
+        # Throttle workload, never disable the camera or detection pipeline.
+        # YOLO frame skipping, smaller inference images, reduced VLM token budget,
+        # and less frequent pipeline runs are applied inside ResourceGovernor.
+        analysis_interval = CONFIG["LOCAL_PIPELINE_INTERVAL_SEC"] * (1.0, 2.0, 4.0)[pressure]
+        if current_time - last_pipeline >= analysis_interval:
+            st.session_state.last_local_pipeline_ts = current_time
+            pipeline_result = run_detection_pipeline(primary_frame)
+            yolo_result = pipeline_result.get("yolo", {})
             st.session_state.last_local_yolo_result = yolo_result
-            st.session_state.last_visual_result = None
-            st.session_state.visual_smoke_streak = 0
-            st.session_state.visual_fire_streak = 0
-            play_critical_alarm(False)
         else:
-            analysis_interval = CONFIG["LOCAL_PIPELINE_INTERVAL_SEC"] * (1, 3.0)[pressure]
-            if current_time - last_pipeline >= analysis_interval:
-                st.session_state.last_local_pipeline_ts = current_time
-                pipeline_result = run_detection_pipeline(primary_frame)
-                yolo_result = pipeline_result.get("yolo", {})
+            yolo_result = st.session_state.get("last_local_yolo_result") or dict(EMPTY_YOLO_RESULT)
+            YOLOFireSmokeDetector.drain_worker_queue()
+            if st.session_state.get("yolo_detection") is not None:
+                yolo_result = st.session_state.yolo_detection
                 st.session_state.last_local_yolo_result = yolo_result
-            else:
-                yolo_result = st.session_state.get("last_local_yolo_result") or dict(EMPTY_YOLO_RESULT)
-                YOLOFireSmokeDetector.drain_worker_queue()
-                if st.session_state.get("yolo_detection") is not None:
-                    yolo_result = st.session_state.yolo_detection
-                    st.session_state.last_local_yolo_result = yolo_result
 
         if 0 in active_frames and primary_frame is not None:
             active_frames[0] = YOLOFireSmokeDetector.draw_boxes_on_frame(primary_frame, yolo_result)
