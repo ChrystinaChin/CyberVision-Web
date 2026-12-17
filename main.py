@@ -50,55 +50,16 @@ except Exception:
     ollama = None
     OLLAMA_AVAILABLE = False
 
-GCP_IMPORT_ERROR = ""
 try:
     from google.cloud import firestore, storage
-    from google.oauth2 import service_account
     GCP_AVAILABLE = True
-except Exception as exc:
+except Exception:
     storage = None
     firestore = None
-    service_account = None
     GCP_AVAILABLE = False
-    GCP_IMPORT_ERROR = repr(exc)
 
-# GCP Credentials Setup (Streamlit Secrets on cloud, local JSON fallback on Windows)
-LOCAL_GCP_KEY = r"E:\FYP\project-dc6771c8-2eaf-4371-b74-c5c505d599a4.json"
-
-
-def get_gcp_credentials():
-    """Load GCP credentials from Streamlit Secrets (cloud) or local JSON (Windows)."""
-    if not GCP_AVAILABLE or service_account is None:
-        return None
-    try:
-        if "gcp_service_account" in st.secrets:
-            return service_account.Credentials.from_service_account_info(
-                dict(st.secrets["gcp_service_account"])
-            )
-    except Exception:
-        pass
-    if os.path.exists(LOCAL_GCP_KEY):
-        return service_account.Credentials.from_service_account_file(LOCAL_GCP_KEY)
-    return None
-
-
-def get_storage_client():
-    creds = get_gcp_credentials()
-    if creds is not None:
-        return storage.Client(project=CONFIG["GCP_PROJECT_ID"], credentials=creds)
-    return storage.Client(project=CONFIG["GCP_PROJECT_ID"])
-
-
-def get_firestore_client():
-    creds = get_gcp_credentials()
-    if creds is not None:
-        return firestore.Client(
-            project=CONFIG["GCP_PROJECT_ID"],
-            database="cybervision",
-            credentials=creds,
-        )
-    return firestore.Client(project=CONFIG["GCP_PROJECT_ID"], database="cybervision")
-
+# GCP Credentials Setup
+os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = r"E:\FYP\project-dc6771c8-2eaf-4371-b74-c5c505d599a4.json"
 
 # =============================================================================
 # CONFIGURATION
@@ -171,15 +132,13 @@ def db_connect() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    """Create or safely migrate the local hazard database."""
+    """Create the table once, under a lock, with retries. Never raises."""
     global _DB_READY
     if _DB_READY:
         return
-
     with _DB_LOCK:
         if _DB_READY:
             return
-
         last_exc: Optional[Exception] = None
         for _ in range(3):
             try:
@@ -190,34 +149,17 @@ def init_db() -> None:
                             timestamp REAL,
                             severity TEXT,
                             description TEXT,
-                            camera_id TEXT DEFAULT 'CAM_01',
-                            synced INTEGER NOT NULL DEFAULT 0
+                            camera_id TEXT,
+                            synced INTEGER DEFAULT 0
                         )
                     """)
-
-                    columns = {
-                        row[1]
-                        for row in conn.execute("PRAGMA table_info(pending_events)").fetchall()
-                    }
-                    if "camera_id" not in columns:
-                        conn.execute(
-                            "ALTER TABLE pending_events ADD COLUMN camera_id TEXT DEFAULT 'CAM_01'"
-                        )
-                    if "synced" not in columns:
-                        conn.execute(
-                            "ALTER TABLE pending_events ADD COLUMN synced INTEGER NOT NULL DEFAULT 0"
-                        )
-                    conn.execute("UPDATE pending_events SET synced = 0 WHERE synced IS NULL")
                     conn.commit()
-
                 _DB_READY = True
-                print("[DB] Database initialized and migrated successfully.", flush=True)
                 return
             except sqlite3.Error as exc:
                 last_exc = exc
                 time.sleep(0.5)
-
-        print(f"[DB] Database initialization failed: {last_exc!r}", flush=True)
+        print(f"[DB] init failed: {last_exc!r}", flush=True)
 
 
 def save_event_locally(
@@ -226,9 +168,10 @@ def save_event_locally(
     description: str,
     camera_id: str = "CAM_01",
 ) -> None:
-    """Persist a hazard event to the local SQLite buffer."""
-    init_db()
+    # Convert float timestamp to a human-readable string format
     formatted_ts = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+
+    init_db()
     try:
         with _DB_LOCK:
             with db_connect() as conn:
@@ -241,7 +184,7 @@ def save_event_locally(
                 )
                 conn.commit()
     except sqlite3.Error as exc:
-        print(f"[DB] Failed to save event locally: {exc!r}", flush=True)
+        print(f"[DB] save_event_locally failed: {exc!r}", flush=True)
 
 
 def _probe_network(host: str, port: int, timeout: float) -> bool:
@@ -284,7 +227,7 @@ def sync_worker_loop() -> None:
         if is_wifi_connected() and GCP_AVAILABLE and firestore is not None:
             try:
                 init_db()
-                db_client = get_firestore_client()
+                db_client = firestore.Client(project=CONFIG["GCP_PROJECT_ID"], database="cybervision")
                 with _DB_LOCK:
                     with db_connect() as conn:
                         cursor = conn.cursor()
@@ -1978,7 +1921,7 @@ def flush_pending_cloud_uploads() -> None:
         return
 
     try:
-        client = get_storage_client()
+        client = storage.Client(project=CONFIG["GCP_PROJECT_ID"])
         bucket = client.bucket(CONFIG["GCP_BUCKET"])
     except Exception as exc:
         print(f"[GCP sync] Storage client failed: {exc!r}", flush=True)
@@ -2044,7 +1987,7 @@ def upload_to_google_cloud_async(frame: np.ndarray, alert: Dict[str, Any]) -> No
             if not ok:
                 return
 
-            client = get_storage_client()
+            client = storage.Client(project=CONFIG["GCP_PROJECT_ID"])
             bucket = client.bucket(CONFIG["GCP_BUCKET"])
 
             image_blob = bucket.blob(image_name)
@@ -2273,11 +2216,11 @@ def evaluate_frame(
 ) -> Dict[str, Any]:
     """Evaluate ONE image for benchmarking.
 
-- Waits for this image's own VLM answer (no stale latest_vlm_text).
-- Does not use st.session_state and has no side effects: no alerts, sounds,
+    - Waits for this image's own VLM answer (no stale latest_vlm_text).
+    - Does not use st.session_state and has no side effects: no alerts, sounds,
       SQLite writes or cloud uploads.
-- Uses a fixed VLM context size so results do not vary with CPU/RAM load.
-- If the VLM fails, vlm_ok is False and vlm_text is "" (never faked as NORMAL).
+    - Uses a fixed VLM context size so results do not vary with CPU/RAM load.
+    - If the VLM fails, vlm_ok is False and vlm_text is "" (never faked as NORMAL).
     """
     visual_result = VisualFireSmokeDetector.detect(frame)
 
@@ -2794,7 +2737,7 @@ def _test_cloud_storage_connection() -> tuple[bool, str]:
     if not GCP_AVAILABLE or storage is None:
         return False, "Google Cloud libraries are unavailable."
     try:
-        client = get_storage_client()
+        client = storage.Client(project=CONFIG["GCP_PROJECT_ID"])
         bucket = client.bucket(CONFIG["GCP_BUCKET"])
         if not bucket.exists(timeout=8):
             return False, f"Bucket '{CONFIG['GCP_BUCKET']}' was not found or is not accessible."
@@ -2809,7 +2752,7 @@ def _sync_pending_now() -> tuple[bool, str]:
     if not GCP_AVAILABLE or firestore is None:
         return False, "Google Cloud Firestore libraries are unavailable."
     try:
-        db_client = get_firestore_client()
+        db_client = firestore.Client(project=CONFIG["GCP_PROJECT_ID"], database="cybervision")
         init_db()
         with _DB_LOCK:
             with db_connect() as conn:
@@ -2846,4 +2789,169 @@ def render_data_logs_page() -> None:
         )
     with reset_col:
         st.markdown("<div style='height: 0.45rem;'></div>", unsafe_allow_html=True)
-        if st.button("Reset logs", icon=":material/restart_alt:", use_container
+        if st.button("Reset logs", icon=":material/restart_alt:", use_container_width=True, key="reset_logs_btn"):
+            try:
+                init_db()
+                with _DB_LOCK:
+                    with db_connect() as conn:
+                        conn.execute("DELETE FROM pending_events")
+                        conn.commit()
+                st.session_state.alert_history.clear()
+                st.session_state.latency_history.clear()
+                st.session_state.latest_detection = None
+                st.session_state.yolo_severity = "NORMAL"
+                st.session_state.last_cloud_sync = ""
+                st.success("Local and current-session logs have been reset. Cloud records were not deleted.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not reset logs: {exc}")
+
+    with st.expander("Cloud Storage & Local Backup Diagnostics", expanded=True):
+        pending_events, pending_images = _get_pending_upload_count()
+        gcs_col, queue_col = st.columns(2)
+        with gcs_col:
+            st.markdown("**GCS Client**")
+            st.markdown(f"<div class='mono-value' style='font-size:1.75rem;font-weight:700'>{'Available' if GCP_AVAILABLE else 'Unavailable'}</div>", unsafe_allow_html=True)
+        with queue_col:
+            st.markdown("**Pending Queue**")
+            st.markdown(f"<div class='mono-value' style='font-size:1.75rem;font-weight:700'>{pending_events} events / {pending_images} imgs</div>", unsafe_allow_html=True)
+
+        last_sync = st.session_state.get("last_cloud_sync") or "Not recorded in this session"
+        st.info(f"Last Cloud Sync: {last_sync}")
+        test_col, sync_col = st.columns(2)
+        with test_col:
+            if st.button("Test Cloud Storage Connection", use_container_width=True, key="test_gcs_btn"):
+                ok, message = _test_cloud_storage_connection()
+                (st.success if ok else st.error)(message)
+        with sync_col:
+            if st.button("Sync Pending Queue Now", use_container_width=True, key="sync_pending_btn"):
+                ok, message = _sync_pending_now()
+                (st.success if ok else st.error)(message)
+                st.rerun()
+
+    st.markdown("### Saved Hazard History")
+    history_df = _get_saved_hazard_history()
+    if history_df.empty:
+        st.info("No saved hazard events yet.")
+    else:
+        st.dataframe(history_df, use_container_width=True, hide_index=True)
+
+    st.markdown("### Current Session Stream Log")
+    session_df = _build_forensic_display_df()
+    if session_df is None or session_df.empty:
+        st.info("No events logged in current session yet.")
+    else:
+        st.dataframe(session_df.iloc[::-1], use_container_width=True, hide_index=True)
+
+
+def render_charts() -> None:
+    c1, c2 = st.columns(2)
+    metrics_df = pd.DataFrame(list(st.session_state.metrics_history))
+
+    if not metrics_df.empty:
+        metrics_df = metrics_df.set_index("time")
+        with c1:
+            st.markdown("#### CPU/RAM Usage")
+            st.line_chart(metrics_df[["cpu", "ram"]])
+    else:
+        c1.info("No resource metrics yet.")
+
+    if st.session_state.alert_history:
+        alert_df = pd.DataFrame(list(st.session_state.alert_history))
+        severity_counts = alert_df["severity"].value_counts().reindex(["NORMAL", "MEDIUM", "HIGH", "CRITICAL"]).fillna(0)
+        with c2:
+            st.markdown("#### Severity Distribution")
+            st.bar_chart(severity_counts)
+    else:
+        c2.info("No alert statistics yet.")
+
+
+def render_analytics_page() -> None:
+    st.markdown("### Analytics")
+    st.markdown("<p class='muted'>Resource usage trends and hazard severity distribution.</p>", unsafe_allow_html=True)
+    render_charts()
+
+
+@st.fragment(run_every=1.0)
+def render_system_load_banner() -> None:
+    p = ResourceGovernor.evaluate_pressure()
+    if p["both"]:
+        st.error(
+            f"CPU {p['cpu']:.1f}% and RAM {p['ram']:.1f}% are both over {CONFIG['CPU_THRESHOLD']}%. "
+            "CPU throttling and memory protection are both active; the VLM is paused.",
+            icon=":material/error:",
+        )
+    elif p["cpu_hot"]:
+        st.error(
+            f"CPU {p['cpu']:.1f}% is over the limit. CPU throttling active: "
+            "detection rate and YOLO resolution reduced.",
+            icon=":material/speed:",
+        )
+    elif p["ram_hot"]:
+        st.error(
+            f"RAM {p['ram']:.1f}% is over the limit. Memory protection active."
+            "VLM paused and caches cleared. YOLO still running.",
+            icon=":material/memory:",
+        )
+
+
+def render_dashboard_page() -> None:
+    with st.container(key="dashboard_page"):
+        render_system_load_banner()
+
+        render_dashboard_header()
+
+        video_col, stats_col = st.columns([2.6, 1], gap="medium")
+
+        with video_col:
+            with st.container():
+                render_video_feed()
+                render_video_status_bar()
+
+        with stats_col:
+            render_live_stats_panel()
+            st.markdown("<div style='height: 0.6rem;'></div>", unsafe_allow_html=True)
+            render_dashboard_settings_panel()
+
+        st.markdown("<div style='height: 0.7rem;'></div>", unsafe_allow_html=True)
+        st.markdown("#### Live Trends")
+        render_resource_trend_preview()
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main() -> None:
+    init_session_state()
+
+    try:
+        google_logged_in = bool(getattr(st.user, "is_logged_in", False))
+    except Exception:
+        google_logged_in = False
+
+    is_authenticated = google_logged_in or st.session_state.get("dev_authenticated", False)
+
+    if not is_authenticated:
+        render_login_page()
+        return
+
+    start_sync_thread()
+    inject_custom_css()
+
+    render_sidebar_nav()
+
+    page = st.session_state.active_page
+
+    if page == "Dashboard":
+        render_dashboard_page()
+    elif page == "Analytics":
+        render_analytics_page()
+    elif page == "Data Logs":
+        render_data_logs_page()
+    else:
+        st.session_state.active_page = "Dashboard"
+        render_dashboard_page()
+
+
+if __name__ == "__main__":
+    main()
