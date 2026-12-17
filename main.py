@@ -51,12 +51,17 @@ except Exception:
     OLLAMA_AVAILABLE = False
 
 try:
-    from google.cloud import firestore, storage
-    GCP_AVAILABLE = True
-except Exception:
-    storage = None
-    firestore = None
-    GCP_AVAILABLE = False
+    from google.oauth2 import service_account
+
+    def get_gcp_credentials():
+        if "gcp_service_account" in st.secrets:
+            return service_account.Credentials.from_service_account_info(
+                dict(st.secrets["gcp_service_account"])
+            )
+        local_key = r"E:\FYP\project-dc6771c8-2eaf-4371-b74-c5c505d599a4.json"
+        if os.path.exists(local_key):
+            return service_account.Credentials.from_service_account_file(local_key)
+        return None
 
 # GCP Credentials Setup
 os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = r"E:\FYP\project-dc6771c8-2eaf-4371-b74-c5c505d599a4.json"
