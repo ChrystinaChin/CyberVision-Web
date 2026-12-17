@@ -59,7 +59,7 @@ except Exception:
     GCP_AVAILABLE = False
 
 # GCP Credentials Setup
-os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = r"E:\FYP\project-dc6771c8-2eaf-4371-b74-c5c505d599a4.json"
+os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = r"D:\project-dc6771c8-2eaf-4371-b74-5fd449bcb4f3.json"
 
 # =============================================================================
 # CONFIGURATION
