@@ -171,21 +171,77 @@ def save_event_locally(
     # Convert float timestamp to a human-readable string format
     formatted_ts = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
-    init_db()
-    try:
-        with _DB_LOCK:
-            with db_connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO pending_events (timestamp, severity, description, camera_id, synced)
-                    VALUES (?, ?, ?, ?, 0)
-                    """,
-                    (formatted_ts, severity, description, camera_id),
-                )
-                conn.commit()
-    except sqlite3.Error as exc:
-        print(f"[DB] save_event_locally failed: {exc!r}", flush=True)
+def init_db() -> None:
+    """Create or safely migrate the local hazard database."""
+    global _DB_READY
 
+    if _DB_READY:
+        return
+
+    with _DB_LOCK:
+        if _DB_READY:
+            return
+
+        last_exc = None
+
+        for _ in range(3):
+            try:
+                with db_connect() as conn:
+
+                    # Create table if it does not exist
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS pending_events (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            timestamp REAL,
+                            severity TEXT,
+                            description TEXT,
+                            camera_id TEXT DEFAULT 'CAM_01',
+                            synced INTEGER NOT NULL DEFAULT 0
+                        )
+                    """)
+
+                    # Inspect existing database columns
+                    columns = {
+                        row[1]
+                        for row in conn.execute(
+                            "PRAGMA table_info(pending_events)"
+                        ).fetchall()
+                    }
+
+                    # Migrate old databases without deleting records
+                    if "camera_id" not in columns:
+                        conn.execute("""
+                            ALTER TABLE pending_events
+                            ADD COLUMN camera_id TEXT DEFAULT 'CAM_01'
+                        """)
+
+                    if "synced" not in columns:
+                        conn.execute("""
+                            ALTER TABLE pending_events
+                            ADD COLUMN synced INTEGER NOT NULL DEFAULT 0
+                        """)
+
+                    # Repair NULL sync statuses
+                    conn.execute("""
+                        UPDATE pending_events
+                        SET synced = 0
+                        WHERE synced IS NULL
+                    """)
+
+                    conn.commit()
+
+                _DB_READY = True
+                print("[DB] Database initialized and migrated successfully.")
+                return
+
+            except sqlite3.Error as exc:
+                last_exc = exc
+                time.sleep(0.5)
+
+        print(f"[DB] Database initialization failed: {last_exc!r}",
+              flush=True)
+
+   
 
 def _probe_network(host: str, port: int, timeout: float) -> bool:
     try:
